@@ -58,6 +58,10 @@ celery_app.conf.update(
     timezone="Asia/Shanghai",
     enable_utc=False,
     broker_connection_retry_on_startup=True,
+    # Redis redelivers unacked messages after this timeout, and ETA tasks stay
+    # unacked until they run, so a longer ETA is delivered more than once.
+    # publish_tasks._claim_execution makes that safe; a day limits the repeats.
+    broker_transport_options={"visibility_timeout": 86400},
     # Ensure non-default task modules are loaded by the worker.
     include=["fastapi_app.tasks.publish_tasks"],
     # Worker pool configuration for Windows

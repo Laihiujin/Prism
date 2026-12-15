@@ -80,7 +80,9 @@ if settings.DOUYIN_TIKTOK_API_ENABLED:
         if douyin_root.exists():
             from douyin_tiktok_api.app.main import app as douyin_tiktok_app  # type: ignore
 
-            app.mount(settings.DOUYIN_TIKTOK_API_PREFIX, douyin_tiktok_app)
+            from douyin_tiktok_api.routing import VersionGateway
+
+            app.mount(settings.DOUYIN_TIKTOK_API_PREFIX, VersionGateway(douyin_tiktok_app))
             logger.info(f"[Douyin_TikTok_API] Mounted at {settings.DOUYIN_TIKTOK_API_PREFIX}")
         else:
             logger.warning(f"[Douyin_TikTok_API] Repo not found at {douyin_root}")
@@ -189,9 +191,14 @@ async def startup_event():
         logger.info(f"[Data] Moved {moved} items for {label} -> {new_path}")
 
     try:
-        _migrate_dir("cookiesFile", Path(settings.BASE_DIR) / "cookiesFile", Path(settings.COOKIE_FILES_DIR))
-        _migrate_dir("fingerprints", Path(settings.BASE_DIR) / "fingerprints", Path(settings.FINGERPRINTS_DIR))
-        _migrate_dir("browser_profiles", Path(settings.BASE_DIR) / "browser_profiles", Path(settings.BROWSER_PROFILES_DIR))
+        if settings.WORKSPACE_ID != "default":
+            # 非默认工作区的 DATA_DIR 就是工作区自己的目录：此时绝不能跑目录搬迁，
+            # 否则会把仓库里的真实 cookiesFile / browser_profiles 搬进工作区并随删除一起丢。
+            logger.info(f"[Workspace] 跳过历史目录搬迁（当前工作区 {settings.WORKSPACE_ID}）")
+        else:
+            _migrate_dir("cookiesFile", Path(settings.BASE_DIR) / "cookiesFile", Path(settings.COOKIE_FILES_DIR))
+            _migrate_dir("fingerprints", Path(settings.BASE_DIR) / "fingerprints", Path(settings.FINGERPRINTS_DIR))
+            _migrate_dir("browser_profiles", Path(settings.BASE_DIR) / "browser_profiles", Path(settings.BROWSER_PROFILES_DIR))
     except Exception as e:
         logger.warning(f"[Data] Migration failed (continuing): {e}")
 
@@ -215,6 +222,17 @@ async def startup_event():
 
 
     # Ensure local SQLite schema is initialized (fresh install / older DB compatibility)
+    try:
+        from fastapi_app.services import workspaces as _workspaces
+
+        if settings.WORKSPACE_ID != _workspaces.DEFAULT_ID:
+            _root = _workspaces.ensure_workspace_dirs(settings.WORKSPACE_ID)
+            logger.info(f"[Workspace] 工作区 {settings.WORKSPACE_ID} 数据根: {_root}")
+        else:
+            logger.info("[Workspace] 使用默认工作区（历史布局）")
+    except Exception as e:
+        logger.warning(f"[Workspace] 工作区目录准备失败（继续）: {e}")
+
     try:
         from fastapi_app.db.schema import ensure_main_db_schema
         from fastapi_app.db.session import main_db_pool
@@ -240,7 +258,7 @@ async def startup_event():
     try:
         from myUtils.task_queue_manager import get_task_manager
 
-        task_db_path = Path(settings.BASE_DIR) / "db" / "task_queue.db"
+        task_db_path = Path(settings.DATA_DIR) / "db" / "task_queue.db"  # 跟随当前工作区
         app.state.task_manager = get_task_manager(
             db_path=task_db_path,
             max_workers=settings.TASK_QUEUE_MAX_WORKERS,
@@ -307,13 +325,7 @@ async def startup_event():
         except Exception as e:
             logger.warning(f"Hermes dashboard autostart failed (continuing): {e}")
 
-    # 启动账号数据清理调度器（每6小时清理一次）
-    try:
-        from fastapi_app.core.account_cleanup_scheduler import start_cleanup_scheduler
-        await start_cleanup_scheduler()
-        logger.info("Account cleanup scheduler started (every 6 hours)")
-    except Exception as e:
-        logger.warning(f"账号数据清理调度器启动失败: {e}")
+    # Account cleanup is a separate, explicit operation; never run it at startup.
 
     try:
         from fastapi_app.agent.hermes_update import start_hermes_update_scheduler
@@ -322,12 +334,24 @@ async def startup_event():
     except Exception as e:
         logger.warning(f"Hermes update scheduler startup failed: {e}")
 
+    # A waiting publishing worker must not depend on the account page polling.
+    from fastapi_app.services.feishu_project import start_verification_notification_relay
+    start_verification_notification_relay()
+    from fastapi_app.services.sentiment_jobs import watch_topics
+    app.state.sentiment_watch_task = asyncio.create_task(watch_topics())
+
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     """应用关闭事件"""
     logger.info("应用正在关闭...")
+    watch = getattr(app.state, "sentiment_watch_task", None)
+    if watch is not None:
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+    from fastapi_app.services.feishu_project import stop_verification_notification_relay
+    await stop_verification_notification_relay()
     from fastapi_app.services.qr_distribution import get_qr_distribution_service
     await get_qr_distribution_service().close()
 
@@ -336,14 +360,6 @@ async def shutdown_event():
         await stop_hermes_update_scheduler()
     except Exception as e:
         logger.warning(f"Hermes update scheduler shutdown failed: {e}")
-
-    # 停止账号数据清理调度器
-    try:
-        from fastapi_app.core.account_cleanup_scheduler import stop_cleanup_scheduler
-        await stop_cleanup_scheduler()
-        logger.info("账号数据清理调度器已停止")
-    except Exception as e:
-        logger.warning(f"账号数据清理调度器停止失败: {e}")
 
     # Cleanup OpenClaw/Hermes agent
     try:
@@ -395,6 +411,10 @@ async def health_check():
 
 # 注册API路由（唯一入口）
 app.include_router(api_router, prefix=settings.API_V1_PREFIX)
+
+# 注册官媒 Chrome 采集插件兼容入口（/openapi/brand/official-media/health & /ingest）
+from .api.v1.official_data_center.router import openapi_compat_router as official_media_compat_router
+app.include_router(official_media_compat_router)
 
 # 注册文件服务路由（用于素材预览）
 from .api.file_service import router as file_service_router

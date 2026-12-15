@@ -9,7 +9,7 @@
  * = [{path: P2..Pn 的 file_path, title?}]，经 /api/v1/publish/batch 建单任务，
  * batch 任务执行时按 video_parts 合并分P（见 batch_publish_service bili_parts 分支）。
  */
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import Image from "next/image"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import {
@@ -33,17 +33,11 @@ import { useToast } from "@/components/ui/use-toast"
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
-import { backendBaseUrl } from "@/lib/env"
+import { ensureVideoFirstFrame } from "@/lib/video-thumbnail"
 import type { Material } from "@/lib/mock-data"
+import { CreatorPublishModule } from "@/components/publish/creator-publish-module"
 import { PageHeader } from "@/components/layout/page-scaffold"
 import { useVisiblePlatforms } from "@/hooks/use-visible-platforms"
-
-function toBackendFileUrl(raw?: string): string {
-  if (!raw) return ""
-  if (raw.startsWith("http")) return raw
-  if (raw.startsWith("/getFile")) return `${backendBaseUrl}${raw}`
-  return `${backendBaseUrl}/getFile?filename=${encodeURIComponent(raw)}`
-}
 
 interface BiliPlan {
   accountId: string | null // B站账号
@@ -97,6 +91,21 @@ export default function BilibiliMultipartPage() {
         : []
     return (list as Material[]).filter((m) => m.type === "video" || /\.(mp4|mov|avi|flv|mkv|wmv)$/i.test(m.filename || ""))
   }, [materialsData])
+
+  // 视频缩略图：用首帧代替视频源（<img> 无法渲染 mp4，之前会显示空白）
+  const [firstFrames, setFirstFrames] = useState<Record<string, string>>({})
+  const videoIds = useMemo(() => videoMaterials.map((m) => String(m.id)), [videoMaterials])
+  useEffect(() => {
+    let active = true
+    for (const id of videoIds) {
+      void ensureVideoFirstFrame(id).then((url) => {
+        if (active && url) setFirstFrames((prev) => (prev[id] ? prev : { ...prev, [id]: url }))
+      })
+    }
+    return () => {
+      active = false
+    }
+  }, [videoIds])
 
   const biliAccounts = useMemo(() => {
     const list = Array.isArray((accountsData as any)?.data)
@@ -277,6 +286,8 @@ export default function BilibiliMultipartPage() {
         }
       />
 
+      <CreatorPublishModule platform="bilibili" selectedAccountIds={plan.accountId ? [plan.accountId] : []} />
+
       {/* 1. 账号 */}
       <section className="space-y-3">
         <Label className="text-base font-medium flex items-center gap-2">
@@ -350,15 +361,19 @@ export default function BilibiliMultipartPage() {
             {selectedParts.map((m, index) => (
               <div key={String(m.id)} className="flex items-center gap-3 rounded-xl border border-border/70 bg-black/40 p-2.5">
                 <div className="relative w-16 h-10 rounded-md overflow-hidden bg-black shrink-0">
-                  {m.fileUrl || (m as any).storageKey || (m as any).file_path ? (
+                  {firstFrames[String(m.id)] ? (
                     <Image
-                      src={toBackendFileUrl((m as any).fileUrl || (m as any).storageKey || (m as any).file_path)}
+                      src={firstFrames[String(m.id)]}
                       alt={m.filename}
                       fill
                       className="object-cover"
                       unoptimized
                     />
-                  ) : null}
+                  ) : (
+                    <div className="absolute inset-0 flex items-center justify-center text-foreground/25">
+                      <Film className="w-4 h-4" />
+                    </div>
+                  )}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -563,9 +578,9 @@ export default function BilibiliMultipartPage() {
                       isSelected ? "border-primary ring-2 ring-primary" : "border-border/70 hover:border-border"
                     )}
                   >
-                    {m.fileUrl || (m as any).storageKey || (m as any).file_path ? (
+                    {firstFrames[String(m.id)] ? (
                       <Image
-                        src={toBackendFileUrl((m as any).fileUrl || (m as any).storageKey || (m as any).file_path)}
+                        src={firstFrames[String(m.id)]}
                         alt={m.filename}
                         fill
                         className="object-cover"

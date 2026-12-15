@@ -53,22 +53,61 @@ async def _post(path: str, json_body: Dict[str, Any]) -> Dict[str, Any]:
         return resp.json()
 
 
-async def fetch_accounts(count: int = 100) -> Dict[str, Any]:
-    """列出所有平台账号（id / 名称 / 平台 / 状态）。"""
+_ACCOUNT_STATUS = {
+    "active": "valid",
+    "inactive": "expired",
+    "all": None,
+    "valid": "valid",
+    "expired": "expired",
+    "error": "error",
+    "file_missing": "file_missing",
+}
+
+
+def account_list_query(count: int = 100, platform: Optional[str] = None, status: Optional[str] = None) -> Dict[str, Any]:
+    """把 list_accounts 的筛选翻译成 /accounts 查询参数。status 省略表示不过滤。"""
     try:
-        body = await _get("/api/v1/accounts/")
+        limit = int(count if count is not None else 100)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"count 必须是整数，收到 {count!r}") from exc
+    params: Dict[str, Any] = {"limit": max(1, min(limit, 1000))}
+    if platform:
+        params["platform"] = str(platform).strip()
+    if status is None or status == "":
+        return params
+    if status not in _ACCOUNT_STATUS:
+        raise ValueError(f"不认识的账号状态 {status!r}；可选：{sorted(_ACCOUNT_STATUS)}")
+    mapped = _ACCOUNT_STATUS[status]
+    if mapped:
+        params["status"] = mapped
+    return params
+
+
+async def fetch_accounts(count: int = 100, platform: Optional[str] = None, status: Optional[str] = None) -> Dict[str, Any]:
+    """列出平台账号。status 省略则不过滤；list_accounts 工具默认传 active。"""
+    try:
+        params = account_list_query(count=count, platform=platform, status=status)
+        body = await _get("/api/v1/accounts/", params=params)
         items = body.get("items") or []
-        slim = [
-            {
-                "id": a.get("id") or a.get("account_id") or a.get("accountId"),
-                "name": a.get("name") or a.get("nickname") or a.get("original_name"),
-                "platform": a.get("platform"),
-                "platform_name": a.get("platform_name") or a.get("platformName"),
-                "status": a.get("status"),
-            }
-            for a in items[:count]
-        ]
-        return _ok({"total": body.get("total", len(slim)), "accounts": slim})
+        slim = []
+        for account in items:
+            account_id = account.get("account_id") or account.get("id") or account.get("accountId")
+            slim.append({
+                "id": account_id,
+                "account_id": account_id,
+                "name": account.get("name") or account.get("nickname") or account.get("original_name"),
+                "platform": account.get("platform"),
+                "platform_name": account.get("platform_name") or account.get("platformName"),
+                "status": account.get("status"),
+            })
+        data = {"total": body.get("total", len(slim)), "accounts": slim}
+        lines = [f"找到 {data['total']} 个账号："]
+        for account in slim:
+            lines.append(
+                f"- [ID: {account.get('account_id')}] {account.get('platform') or 'unknown'} - "
+                f"{account.get('name') or 'N/A'} ({account.get('status') or 'unknown'})"
+            )
+        return {"ok": True, "message": "", "output": "\n".join(lines), "data": data}
     except Exception as exc:  # noqa: BLE001
         return _err(f"accounts 失败（后端需运行在 {BACKEND_URL}）: {exc}")
 
@@ -103,6 +142,8 @@ async def publish_batch(
     description: Optional[str] = None,
     topics: Optional[List[str]] = None,
     scheduled_time: Optional[str] = None,
+    platform_material_presets: Optional[Dict[str, str]] = None,
+    platform_settings: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """把素材批量发布到账号（Celery + 浏览器模式，不走 HTTP 逆向登录）。"""
     try:
@@ -116,6 +157,10 @@ async def publish_batch(
         }
         if scheduled_time:
             body["scheduled_time"] = scheduled_time
+        if platform_material_presets:
+            body["items"] = [{"file_id": file_id, "platform_material_presets": platform_material_presets} for file_id in file_ids]
+        if platform_settings:
+            body["platform_settings"] = platform_settings
         result = await _post("/api/v1/publish/batch", body)
         data = result.get("data") or result
         return _ok({"publish": data}, result.get("message", ""))

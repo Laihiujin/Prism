@@ -29,6 +29,8 @@ celery<5.5.0
 patchright==1.59.1
 # Firefox requires the upstream driver. Chromium stays on Patchright.
 playwright==1.58.0
+# Persona 账号可切到 camoufox（Firefox 内核指纹）；浏览器本体用 `python -m camoufox fetch` 下载。
+camoufox>=0.5.9
 selenium
 
 # ---- HTTP 客户端 ----

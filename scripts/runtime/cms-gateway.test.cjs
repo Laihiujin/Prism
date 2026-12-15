@@ -103,3 +103,14 @@ test('websocket upgrades require authentication and the correct origin', async t
   assert.equal(await connect({ Cookie: auth.Cookie, Origin: 'https://attacker.invalid' }), 401);
   assert.equal(await connect({ Cookie: auth.Cookie }), 101);
 });
+
+test('CMS does not report a requested but missing connector as public', async t => {
+  const f = await fixture(t);
+  const auth = await f.login();
+  assert.equal((await f.request('/api/cms/security', 'PUT', { publicEnabled: true }, auth)).status, 200);
+  const status = await (await f.request('/api/cms/status', 'GET', undefined, auth)).json();
+  assert.equal(status.publicConfigured, true);
+  assert.equal(status.publicEnabled, false);
+  assert.equal(status.publicUrl, null);
+  assert.deepEqual(f.calls, [true]);
+});

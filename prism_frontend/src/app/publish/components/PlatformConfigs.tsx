@@ -1,9 +1,11 @@
+import { CreatorPublishModule } from "@/components/publish/creator-publish-module"
 import { Label } from "@/components/ui/label"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { MapPin, Link, Gamepad2, Smartphone, FileText, ImageIcon, Sparkles, CalendarClock, Music2, X } from "lucide-react"
 import { Switch } from "@/components/ui/switch"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useEffect, useState } from "react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogClose } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -89,6 +91,67 @@ function usePlatformField(data: any, onChange: (data: any) => void, platform: st
         })
     }
     return [value, setValue] as const
+}
+
+// 抖音、B站默认只存草稿；打开配置时写入，确保提交时后端能读到。
+function useSaveAsDraft(data: any, onChange: (data: any) => void, platform: string, supported = true) {
+    const [saveAsDraft, setSaveAsDraft] = usePlatformField(data, onChange, platform, "save_as_draft", true)
+    const stored = data?.platformSettings?.[platform]?.save_as_draft
+    useEffect(() => {
+        if (supported && stored === undefined) setSaveAsDraft(true)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [stored])
+    return [saveAsDraft, setSaveAsDraft] as const
+}
+
+function SaveAsDraftSwitch({ checked, onChange, hint }: { checked: boolean; onChange: (value: boolean) => void; hint: string }) {
+    return (
+        <div className="space-y-1 rounded-lg border border-border/70 bg-card/20 px-3 py-2">
+            <div className="flex items-center justify-between">
+                <Label className="text-xs text-muted-foreground">只存草稿，不发布</Label>
+                <Switch checked={checked} onCheckedChange={onChange} />
+            </div>
+            <p className="text-[10px] text-foreground/40">{checked ? hint : "已关闭：提交后会真实发布。"}</p>
+        </div>
+    )
+}
+
+function CoverPathUpload({ id, label, value, onChange }: { id: string; label: string; value: string; onChange: (path: string) => void }) {
+    const [uploading, setUploading] = useState(false)
+    const [error, setError] = useState("")
+    return (
+        <div className="space-y-1">
+            <Label htmlFor={id} className="text-xs text-muted-foreground">{label}</Label>
+            <Input
+                id={id}
+                type="file"
+                accept="image/png,image/jpeg"
+                disabled={uploading}
+                className="bg-card/20 border-border/70 text-xs"
+                onChange={async e => {
+                    const file = e.target.files?.[0]
+                    if (!file) return
+                    setUploading(true)
+                    setError("")
+                    try {
+                        const body = new FormData()
+                        body.append("file", file)
+                        const response = await fetch(`${backendBaseUrl}/api/v1/files/upload`, { method: "POST", body })
+                        const result = await response.json()
+                        if (!response.ok || !result.data?.saved_path) throw new Error(result.detail || "封面上传失败")
+                        onChange(result.data.saved_path)
+                    } catch (uploadError) {
+                        setError(uploadError instanceof Error ? uploadError.message : "封面上传失败")
+                    } finally {
+                        setUploading(false)
+                    }
+                }}
+            />
+            {uploading && <p className="text-[10px] text-foreground/40">正在上传…</p>}
+            {value && !uploading && <p className="text-[10px] text-foreground/40">已选择封面</p>}
+            {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+        </div>
+    )
 }
 
 // 挂载对象（小程序/游戏/应用/公众号文章）。真实列表在平台发布页联想产生，
@@ -297,11 +360,17 @@ function POIDialog({ onSelect }: { onSelect: (poi: any) => void }) {
     )
 }
 
-export function DouyinConfig({ data, onChange }: ConfigProps) {
+export function DouyinConfig({ data, onChange, draftSupported = true }: ConfigProps & { draftSupported?: boolean }) {
     const [selectedMiniProgram, setSelectedMiniProgram] = usePlatformField(data, onChange, "douyin", "miniProgram", null as MountableItem | null)
     const [selectedPOI, setSelectedPOI] = usePlatformField(data, onChange, "douyin", "poi", null as any)
     const [coverOrientation, setCoverOrientation] = usePlatformField(data, onChange, "douyin", "coverOrientation", "landscape" as "landscape" | "portrait")
     const [useAIRandomCover, setUseAIRandomCover] = usePlatformField(data, onChange, "douyin", "useAIRandomCover", false)
+    const [saveAsDraft, setSaveAsDraft] = useSaveAsDraft(data, onChange, "douyin", draftSupported)
+    const [coverLandscape, setCoverLandscape] = usePlatformField(data, onChange, "douyin", "cover_landscape", "")
+    const [coverPortrait, setCoverPortrait] = usePlatformField(data, onChange, "douyin", "cover_portrait", "")
+    const [paidPrice, setPaidPrice] = usePlatformField(data, onChange, "douyin", "paid_price", "")
+    const [paidTitle, setPaidTitle] = usePlatformField(data, onChange, "douyin", "paid_title", "")
+    const [paidFreeTrial, setPaidFreeTrial] = usePlatformField(data, onChange, "douyin", "paid_free_trial", false)
     const [coverFile, setCoverFile] = usePlatformField(data, onChange, "douyin", "coverFile", "" as string)
     const [collection, setCollection] = usePlatformField(data, onChange, "douyin", "collection", "" as string)
     const [bgm, setBgm] = usePlatformField(data, onChange, "douyin", "bgm", "" as string)
@@ -339,6 +408,8 @@ export function DouyinConfig({ data, onChange }: ConfigProps) {
                 <h3 className="text-sm font-medium text-foreground/80">抖音配置</h3>
                 <Badge variant="outline" className="text-[10px] border-border text-white">抖音</Badge>
             </div>
+
+            <CreatorPublishModule platform="douyin" selectedAccountIds={data?.accounts} />
 
             <div className="grid gap-4">
                 {/* 挂载小程序/游戏/应用 */}
@@ -397,6 +468,27 @@ export function DouyinConfig({ data, onChange }: ConfigProps) {
                         </div>
                     )}
                 </div>
+
+                {draftSupported && (
+                    <>
+                        <SaveAsDraftSwitch checked={!!saveAsDraft} onChange={setSaveAsDraft} hint="点「暂存离开」后在同一账号状态的上传页「继续编辑」找回；不会发布。" />
+                        <div className="space-y-2">
+                            <CoverPathUpload id="douyin-cover-landscape" label="横封面 4:3" value={coverLandscape} onChange={setCoverLandscape} />
+                            <CoverPathUpload id="douyin-cover-portrait" label="竖封面 3:4" value={coverPortrait} onChange={setCoverPortrait} />
+                            <p className="text-[10px] text-foreground/40">两张都提供时分别上传；只在存草稿时生效。</p>
+                        </div>
+                        <div className="space-y-2 rounded-lg border border-border/70 bg-card/20 px-3 py-2">
+                            <Label className="text-xs text-muted-foreground">付费视频（账号和视频有此项时生效）</Label>
+                            <Input type="number" min={0} placeholder="售价（元），留空不开启" value={paidPrice} onChange={e => setPaidPrice(e.target.value)} className="bg-card/20 border-border/70 text-xs" />
+                            <Input maxLength={28} placeholder="商品标题" value={paidTitle} onChange={e => setPaidTitle(e.target.value)} className="bg-card/20 border-border/70 text-xs" />
+                            <div className="flex items-center justify-between">
+                                <Label className="text-xs text-muted-foreground">有试看</Label>
+                                <Switch checked={!!paidFreeTrial} onCheckedChange={setPaidFreeTrial} />
+                            </div>
+                            <p className="text-[10px] text-foreground/40">付费协议需你本人在抖音页面勾选；此项未实测。</p>
+                        </div>
+                    </>
+                )}
 
                 {/* 封面：横/竖 + 上传 + AI 智能推荐随机 */}
                 <div className="space-y-2">
@@ -704,16 +796,43 @@ export function BilibiliConfig({ data, onChange }: ConfigProps) {
     const [openSubtitle, setOpenSubtitle] = usePlatformField(data, onChange, "bilibili", "open_subtitle", false)
     // 与 biliup-rs Studio 同名的稿件开关（0/1 或布尔），后端原样随投稿提交
     const [noReprint, setNoReprint] = usePlatformField(data, onChange, "bilibili", "no_reprint", 0)
-    const [isOnlySelf, setIsOnlySelf] = usePlatformField(data, onChange, "bilibili", "is_only_self", 0)
+    const [isOnlySelf] = usePlatformField(data, onChange, "bilibili", "is_only_self", 0)
     const [dolby, setDolby] = usePlatformField(data, onChange, "bilibili", "dolby", 0)
     const [losslessMusic, setLosslessMusic] = usePlatformField(data, onChange, "bilibili", "lossless_music", 0)
     const [upSelectionReply, setUpSelectionReply] = usePlatformField(data, onChange, "bilibili", "up_selection_reply", false)
     const [upCloseReply, setUpCloseReply] = usePlatformField(data, onChange, "bilibili", "up_close_reply", false)
     const [upCloseDanmu, setUpCloseDanmu] = usePlatformField(data, onChange, "bilibili", "up_close_danmu", false)
+    const [saveAsDraft, setSaveAsDraft] = useSaveAsDraft(data, onChange, "bilibili")
+    const [cover4x3, setCover4x3] = usePlatformField(data, onChange, "bilibili", "cover_4x3", "")
+    const [cover16x9, setCover16x9] = usePlatformField(data, onChange, "bilibili", "cover_16x9", "")
+    const [matrixSameAsMain, setMatrixSameAsMain] = usePlatformField(data, onChange, "bilibili", "matrix_same_as_main", true)
+    const [commercial] = usePlatformField(data, onChange, "bilibili", "commercial", false)
+    const [commercialTab, setCommercialTab] = usePlatformField(data, onChange, "bilibili", "commercial_tab", "视频带货")
+    const [commercialOption, setCommercialOption] = usePlatformField(data, onChange, "bilibili", "commercial_option", "投稿后再添加商品")
+    const [commercialIndustry, setCommercialIndustry] = usePlatformField(data, onChange, "bilibili", "commercial_industry", "")
+    const [commercialBrand, setCommercialBrand] = usePlatformField(data, onChange, "bilibili", "commercial_brand", "")
+    const [watermark, setWatermark] = usePlatformField(data, onChange, "bilibili", "watermark", false)
+    const [hideInSpace, setHideInSpace] = usePlatformField(data, onChange, "bilibili", "hide_in_space", false)
+
+    const setBilibiliVisibility = (privateOnly: boolean) => {
+        const settings = data?.platformSettings || {}
+        onChange({ platformSettings: {
+            ...settings,
+            bilibili: { ...(settings.bilibili || {}), is_only_self: privateOnly ? 1 : 0, ...(privateOnly ? { commercial: false } : {}) },
+        } })
+    }
+    const setBilibiliCommercial = (enabled: boolean) => {
+        const settings = data?.platformSettings || {}
+        onChange({ platformSettings: {
+            ...settings,
+            bilibili: { ...(settings.bilibili || {}), commercial: enabled, ...(enabled ? { is_only_self: 0 } : {}) },
+        } })
+    }
 
     const studioToggles: { label: string; checked: boolean; set: (value: boolean) => void; hidden?: boolean }[] = [
         { label: "禁止转载", checked: noReprint === 1, set: v => setNoReprint(v ? 1 : 0), hidden: copyright !== 1 },
-        { label: "仅自己可见", checked: isOnlySelf === 1, set: v => setIsOnlySelf(v ? 1 : 0) },
+        { label: "添加水印", checked: !!watermark, set: setWatermark },
+        { label: "在个人空间-投稿中隐藏", checked: !!hideInSpace, set: setHideInSpace },
         { label: "杜比音效", checked: dolby === 1, set: v => setDolby(v ? 1 : 0) },
         { label: "Hi-Res 无损音质", checked: losslessMusic === 1, set: v => setLosslessMusic(v ? 1 : 0) },
         { label: "精选评论", checked: !!upSelectionReply, set: setUpSelectionReply },
@@ -757,7 +876,67 @@ export function BilibiliConfig({ data, onChange }: ConfigProps) {
                 <Badge variant="outline" className="text-[10px] border-border text-white">B站</Badge>
             </div>
 
+            <CreatorPublishModule platform="bilibili" selectedAccountIds={data?.accounts} />
+
             <div className="space-y-4">
+                <SaveAsDraftSwitch checked={!!saveAsDraft} onChange={setSaveAsDraft} hint="点「存草稿」后到B站稿件管理-草稿查看；不会投稿。" />
+
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card/20 px-3 py-2">
+                    <div>
+                        <Label className="text-xs text-muted-foreground">仅自己可见</Label>
+                        <p className="text-[10px] text-foreground/40">与商业推广互斥；开启私密会关闭商业推广，开启商业推广会关闭私密。</p>
+                    </div>
+                    <Switch checked={isOnlySelf === 1} onCheckedChange={setBilibiliVisibility} />
+                </div>
+
+                <div className="space-y-2">
+                    <CoverPathUpload id="bilibili-cover-4x3" label="首页推荐封面 4:3" value={cover4x3} onChange={setCover4x3} />
+                    <CoverPathUpload id="bilibili-cover-16x9" label="个人空间封面 16:9" value={cover16x9} onChange={setCover16x9} />
+                    <div className="flex items-center justify-between">
+                        <Label className="text-xs text-muted-foreground">封面矩阵第 1 组也用这两张</Label>
+                        <Switch checked={!!matrixSameAsMain} onCheckedChange={setMatrixSameAsMain} />
+                    </div>
+                    <p className="text-[10px] text-foreground/40">两张需同时提供；只在存草稿时生效。账号页面没有封面矩阵时会报错。</p>
+                </div>
+
+                <div className="space-y-2 rounded-lg border border-border/70 bg-card/20 px-3 py-2">
+                    <div className="flex items-center justify-between">
+                        <Label className="text-xs text-muted-foreground">增加商业推广信息</Label>
+                        <Switch checked={!!commercial} onCheckedChange={setBilibiliCommercial} />
+                    </div>
+                    {isOnlySelf === 1 && <p className="text-[10px] text-foreground/40">B站规定仅自己可见的稿件不支持商业推广。</p>}
+                    {commercial && (
+                        <>
+                            <Label className="text-xs text-muted-foreground">推广类型（按账号权限显示）</Label>
+                            <div className="flex flex-wrap gap-2">
+                                {["视频带货", "花火官方合作", "其他"].map(option => (
+                                    <button key={option} type="button" aria-pressed={commercialTab === option} onClick={() => setCommercialTab(option)}
+                                        className={cn("cursor-pointer border px-3 py-1 text-xs transition-colors", commercialTab === option ? "border-foreground bg-foreground text-background" : "border-border/70 bg-black text-muted-foreground")}>
+                                        {option}
+                                    </button>
+                                ))}
+                            </div>
+                            {commercialTab === "视频带货" && (
+                                <div className="flex flex-wrap gap-2">
+                                    {["投稿后再添加商品", "添加商品投稿"].map(option => (
+                                        <button key={option} type="button" aria-pressed={commercialOption === option} onClick={() => setCommercialOption(option)}
+                                            className={cn("cursor-pointer border px-3 py-1 text-xs transition-colors", commercialOption === option ? "border-foreground bg-foreground text-background" : "border-border/70 bg-black text-muted-foreground")}>
+                                            {option}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                            {commercialTab === "其他" && (
+                                <>
+                                    <Input placeholder="行业" value={commercialIndustry} onChange={e => setCommercialIndustry(e.target.value)} className="bg-card/20 border-border/70 text-xs" />
+                                    <Input placeholder="推广品牌" value={commercialBrand} onChange={e => setCommercialBrand(e.target.value)} className="bg-card/20 border-border/70 text-xs" />
+                                </>
+                            )}
+                            <p className="text-[10px] text-foreground/40">账号没有所选类型时会报错，不会跳过。B站重新打开草稿时会移除商业推广，投稿前需在页面重新勾选。</p>
+                        </>
+                    )}
+                </div>
+
                 {/* 分区选择（tid） */}
                 <div className="space-y-2">
                     <Label className="text-xs text-muted-foreground">分区</Label>
@@ -873,6 +1052,32 @@ export function BilibiliConfig({ data, onChange }: ConfigProps) {
 export function VideoChannelConfig({ data, onChange }: ConfigProps) {
     // articleUrl：视频号「关联 → 公众号文章 → 粘贴链接」（无确认按钮，见 channels skill）
     const [articleUrl, setArticleUrl] = usePlatformField(data, onChange, "channels", "articleUrl", "" as string)
+    const action = data?.platformSettings?.channels?.action || (data?.platformSettings?.channels?.save_as_draft === false ? "publish" : "draft")
+    const setAction = (value: string) => {
+        const settings = data?.platformSettings || {}
+        onChange({ platformSettings: {
+            ...settings,
+            channels: { ...(settings.channels || {}), action: value, save_as_draft: value === "draft" },
+        } })
+    }
+    const [cover3x4, setCover3x4] = usePlatformField(data, onChange, "channels", "cover_3x4", "")
+    const [cover4x3, setCover4x3] = usePlatformField(data, onChange, "channels", "cover_4x3", "")
+    const [declareOriginal, setDeclareOriginal] = usePlatformField(data, onChange, "channels", "declare_original", false)
+    const videoMark = data?.platformSettings?.channels?.video_mark
+        || (data?.platformSettings?.channels?.marketing_mark ? "内容包含营销广告" : "")
+    const setVideoMark = (value: string) => {
+        const settings = data?.platformSettings || {}
+        onChange({
+            platformSettings: {
+                ...settings,
+                channels: {
+                    ...(settings.channels || {}),
+                    video_mark: value,
+                    marketing_mark: value === "内容包含营销广告",
+                },
+            },
+        })
+    }
     // miniProgram：挂载小程序（视频号发布页「关联」区；此处采集名称/链接）
     const [miniProgramName, setMiniProgramName] = usePlatformField(data, onChange, "channels", "miniProgramName", "" as string)
     const [selectedLocation, setSelectedLocation] = usePlatformField(data, onChange, "channels", "location", null as any)
@@ -888,6 +1093,47 @@ export function VideoChannelConfig({ data, onChange }: ConfigProps) {
             <div className="flex items-center justify-between">
                 <h3 className="text-sm font-medium text-foreground/80">视频号配置</h3>
                 <Badge variant="outline" className="text-[10px] border-border text-white">视频号</Badge>
+            </div>
+
+            <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">任务动作</Label>
+                <div className="grid grid-cols-3 gap-2">
+                    {([[
+                        "draft", "保存草稿"
+                    ], ["preview", "手机预览"], ["publish", "发表"]] as const).map(([value, label]) => (
+                        <Button key={value} type="button" variant={action === value ? "default" : "outline"} size="sm" onClick={() => setAction(value)}>{label}</Button>
+                    ))}
+                </div>
+                <p className="text-[10px] text-foreground/40">{action === "draft" ? "保存到视频号草稿箱，不发表。" : action === "preview" ? "请求手机预览，不发表。" : "提交任务后会真实发表。"}</p>
+            </div>
+            <div className="space-y-2">
+                <CoverPathUpload id="channels-cover-3x4" label="个人主页卡片封面 3:4" value={cover3x4} onChange={setCover3x4} />
+                <CoverPathUpload id="channels-cover-4x3" label="分享卡片封面 4:3" value={cover4x3} onChange={setCover4x3} />
+                <p className="text-[10px] text-foreground/40">只在存草稿时生效。</p>
+            </div>
+            <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">视频标注</Label>
+                <Select value={videoMark || "无需标注"} onValueChange={value => setVideoMark(value === "无需标注" ? "" : value)}>
+                    <SelectTrigger className="bg-card/20 border-border/70 text-xs"><SelectValue placeholder="选择视频标注" /></SelectTrigger>
+                    <SelectContent>
+                        {[
+                            "无需标注",
+                            "含AI生成内容",
+                            "内容为虚构剧情，仅供娱乐",
+                            "个人观点，仅供参考",
+                            "内容包含营销广告",
+                            "内容为自行拍摄",
+                            "内容为转载",
+                        ].map(mark => <SelectItem key={mark} value={mark}>{mark}</SelectItem>)}
+                    </SelectContent>
+                </Select>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+                <div>
+                    <Label className="text-xs text-muted-foreground">声明原创</Label>
+                    <p className="text-[10px] text-foreground/40">开启后在视频号页面勾选原创并确认原创声明条款；未开启则不操作。</p>
+                </div>
+                <Switch checked={!!declareOriginal} onCheckedChange={setDeclareOriginal} />
             </div>
 
             <div className="grid gap-4">

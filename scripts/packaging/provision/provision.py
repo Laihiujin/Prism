@@ -109,6 +109,16 @@ def write_launcher_wrapper(env_dir: Path, src: Path, name: str, launch_module: s
     return True
 
 
+def uv_override_dependencies(project_dir: Path) -> list[str]:
+    """Return the project's [tool.uv] override-dependencies, if it declares any."""
+    import tomllib
+    pyproject = project_dir / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    return list(data.get("tool", {}).get("uv", {}).get("override-dependencies", []))
+
+
 def install_component(env_dir: Path, comp: dict, mirror, dry_run: bool = False) -> bool:
     """把组件接入目标 env（venv 或 conda 均可）。best-effort，不因单个组件失败而中止供给。
 
@@ -140,9 +150,24 @@ def install_component(env_dir: Path, comp: dict, mirror, dry_run: bool = False) 
         log(f"安装组件 {name} -> {spec}")
         rc = 1
         indexes = [mirror["pypi"], "https://mirrors.aliyun.com/pypi/simple", "https://pypi.org/simple"]
+        overrides = uv_override_dependencies(pip_target)
         for index in dict.fromkeys(indexes):
-            rc = run([str(py), "-m", "pip", "install", "--timeout", "30", "--retries", "2", "-e", spec, *comp.get("runtime_dependencies", [])],
-                     env_extra={"PIP_INDEX_URL": index}, check=False)
+            pip_env = {"PIP_INDEX_URL": index}
+            if overrides:
+                # pip has no overrides; such a project only resolves with uv.
+                rc = run([str(py), "-m", "pip", "install", "--timeout", "30", "--retries", "2", "uv"],
+                         env_extra=pip_env, check=False)
+                if rc != 0:
+                    continue
+                with tempfile.TemporaryDirectory(prefix="prism-overrides-") as temp:
+                    override_file = Path(temp) / "overrides.txt"
+                    override_file.write_text("\n".join(overrides) + "\n", encoding="utf-8")
+                    rc = run([str(py), "-m", "uv", "pip", "install", "--python", str(py),
+                              "--default-index", index, "--overrides", str(override_file),
+                              "-e", spec, *comp.get("runtime_dependencies", [])], check=False)
+            else:
+                rc = run([str(py), "-m", "pip", "install", "--timeout", "30", "--retries", "2", "-e", spec, *comp.get("runtime_dependencies", [])],
+                         env_extra=pip_env, check=False)
             if rc == 0:
                 break
         if rc == 0:

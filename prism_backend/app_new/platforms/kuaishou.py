@@ -1,8 +1,11 @@
 """
 Kuaishou Platform Adapter - 快手平台适配器
 
-Playwright扫码实现
-复制自: prism_backend/fastapi_app/api/v1/auth/services.py::KuaishouLoginService
+Playwright扫码实现。
+✅ 这是快手扫码登录的**唯一生产实现**：worker.py 的 PLATFORM_ADAPTERS 指向本文件。
+
+历史来源: fastapi_app/api/v1/auth/services.py::KuaishouLoginService
+  —— 那份旧实现已标注为死代码，不参与任何实际链路，请勿再去修改它。
 """
 import asyncio
 import uuid
@@ -40,10 +43,13 @@ class KuaishouAdapter(PlatformAdapter):
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform=self.platform_name,
-                account_id=self.account_id,
+                account_id=None,
                 headless=self.headless,
+                force_ephemeral=True,
+                disable_proxy=True,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
-                launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
+                launch_kwargs={"args": ["--disable-blink-features=AutomationControlled"]},
+                engine_override="chromium",  # 登录二维码固定 chromium 无头，且不复用账号 profile
             )
             page = await context.new_page()
 
@@ -56,51 +62,118 @@ class KuaishouAdapter(PlatformAdapter):
             })
 
             # 访问快手创作者中心
+            # 注意：必须等完整 load（不能只等 domcontentloaded）——快手登录入口由前端
+            # 渲染，DOM 就绪时「立即登录」还不存在，过早去点会导致后面取不到二维码。
             await page.goto("https://cp.kuaishou.com/profile", timeout=60000)
 
+            # 等登录入口出现（页面渲染有快有慢，轮询而不是 fixed sleep）
+            entry = None
+            deadline = asyncio.get_event_loop().time() + 20
+            while asyncio.get_event_loop().time() < deadline:
+                for login_text in ("立即登录", "登录"):
+                    try:
+                        candidate = page.get_by_role("link", name=login_text)
+                        if await candidate.count():
+                            entry = candidate.first
+                            break
+                    except Exception:
+                        continue
+                if entry is not None:
+                    break
+                await asyncio.sleep(1)
+
             # 尝试点击登录按钮
-            try:
-                await page.get_by_role("link", name="立即登录").click(timeout=3000)
-            except Exception:
-                pass
+            if entry is not None:
+                try:
+                    await entry.click(timeout=5000)
+                except Exception:
+                    pass
 
             # 切换到扫码登录
+            # 点击「立即登录」会跳转到 passport.kuaishou.com 登录页；跳转完成前
+            # 「扫码登录」标签并不存在，过早查询必然 count=0 而直接跳过，侧栏就
+            # 留在短信登录界面，二维码永远不会出现。所以先等跳转稳定再轮询点击。
             try:
-                await page.get_by_text("扫码登录").click(timeout=3000)
+                await page.wait_for_url("**/passport.kuaishou.com/**", timeout=30000)
+            except Exception:
+                pass
+            try:
+                await page.wait_for_load_state("load", timeout=20000)
             except Exception:
                 pass
 
-            # 等待二维码加载
-            await asyncio.sleep(2)
+            tab = None
+            deadline = asyncio.get_event_loop().time() + 20
+            while asyncio.get_event_loop().time() < deadline:
+                try:
+                    candidate = page.get_by_text("扫码登录", exact=False)
+                    if await candidate.count():
+                        tab = candidate.first
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(1)
+            if tab is not None:
+                try:
+                    await tab.click(timeout=5000)
+                except Exception:
+                    pass
 
-            # 提取二维码
-            img = page.get_by_role("img", name="qrcode")
-            src = await img.get_attribute("src") if await img.count() > 0 else None
+            # 2026-11 实测登录页结构：div.qrcode > img[alt="qrcode"]（显示 180×180，
+            # 实际位图 125×125，src 已是 base64 data URL）。旧代码只 fixed sleep(2)
+            # 后取一次，页面稍慢就取不到，于是把整页 body 截图当成二维码返回——
+            # 前端显示出来就是「登录页整屏画面」，看起来像二维码没出来。
+            # 现在改为轮询等待二维码元素真正可见，并且绝不回退到整页截图。
+            qr_candidates = (
+                'img[alt="qrcode"]',
+                '.qrcode img',
+                'div.qrcode img',
+                'img[src*="qrcode"]',
+            )
+            qr = None
+            deadline = asyncio.get_event_loop().time() + 30
+            while asyncio.get_event_loop().time() < deadline:
+                for selector in qr_candidates:
+                    try:
+                        locator = page.locator(selector)
+                        for index in range(await locator.count()):
+                            candidate = locator.nth(index)
+                            if await candidate.is_visible():
+                                qr = candidate
+                                break
+                    except Exception:
+                        continue
+                    if qr is not None:
+                        break
+                if qr is not None:
+                    break
+                await asyncio.sleep(1)
 
-            if not src:
-                await asyncio.sleep(2)
-                src = await img.get_attribute("src") if await img.count() > 0 else None
+            if qr is None:
+                # 没有二维码就不返回假图；让前端明确报「获取失败」。
+                raise RuntimeError("快手登录页二维码暂不可用，请重新获取")
 
-            if src:
-                logger.info(f"[Kuaishou] QR code extracted: session={session_id[:8]}")
-                return QRCodeData(
-                    session_id=session_id,
-                    qr_url="https://cp.kuaishou.com/profile",
-                    qr_image=src,
-                    expires_in=300
-                )
-
-            # 降级: 截图
-            elem = await page.query_selector("img") or await page.query_selector("body")
-            png = await elem.screenshot(type="png")
             import base64
-            b64 = base64.b64encode(png).decode("utf-8")
 
-            logger.warning(f"[Kuaishou] QR not found, using screenshot: session={session_id[:8]}")
+            src = None
+            try:
+                src = await qr.get_attribute("src")
+            except Exception:
+                src = None
+
+            if src and src.startswith("data:image/"):
+                # 已是内联图片，直接交给前端渲染，避免相对路径/跨域问题。
+                qr_image = src
+            else:
+                # 元素截图：比整页截图精确，也不会把登录界面当成二维码。
+                png = await qr.screenshot(type="png")
+                qr_image = f"data:image/png;base64,{base64.b64encode(png).decode('utf-8')}"
+
+            logger.info(f"[Kuaishou] QR code extracted: session={session_id[:8]}")
             return QRCodeData(
                 session_id=session_id,
                 qr_url="https://cp.kuaishou.com/profile",
-                qr_image=f"data:image/png;base64,{b64}",
+                qr_image=qr_image,
                 expires_in=300
             )
 

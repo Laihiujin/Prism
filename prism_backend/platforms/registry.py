@@ -106,6 +106,14 @@ _PLATFORM_META: dict[int, dict[str, Any]] = {
         "native": True,
         "kind": "post",
     },
+    10: {
+        "name": "微博",
+        "aliases": ["weibo", "wb"],
+        "login_url": "https://weibo.com/login.php",
+        # 暂无发布/上传适配器（用户只要求登录、cookie、数据回收）。
+        "publish_url": None,
+        "uploader": None,
+    },
 }
 
 # 从 _PLATFORM_META 派生别名 → 代码 映射，避免两份列表漂移。
@@ -119,7 +127,11 @@ _uploaders_by_code: Dict[int, PlatformUploader] | None = None
 def _build_registry() -> Dict[int, PlatformUploader]:
     registry: Dict[int, PlatformUploader] = {}
     for platform_code, meta in _PLATFORM_META.items():
-        module_name, attr_name = meta["uploader"]
+        uploader = meta.get("uploader")
+        # 没有发布能力的平台（如微博 10）跳过：只登记元信息，不注册 uploader。
+        if not uploader:
+            continue
+        module_name, attr_name = uploader
         module = importlib.import_module(module_name)
         registry[platform_code] = getattr(module, attr_name)
     return registry

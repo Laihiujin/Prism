@@ -46,9 +46,14 @@ def build_workflow_tool_specs():
         ("login_browser_pointer", "操作登录浏览器：点击拖动、wheel滚动、text文字、key按键；坐标0到1。人工验证码交给用户处理。", "POST", "/auth/qrcode/pointer/{session_id}", {"session_id": S, "action": {"type": "string", "enum": ["down", "move", "up", "cancel", "wheel", "text", "key"]}, "x": {"type": "number", "minimum": 0, "maximum": 1}, "y": {"type": "number", "minimum": 0, "maximum": 1}, "delta_x": {"type": "number", "minimum": -2000, "maximum": 2000}, "delta_y": {"type": "number", "minimum": -2000, "maximum": 2000}, "text": S, "key": S}, ["session_id", "action"], "json"),
         ("get_browser_runtime", "查询已安装浏览器及当前Provider。", "GET", "/system/browser-runtime/status", {}, [], "json"),
         ("get_platform_browser_preferences", "读取各平台浏览器选择。", "GET", "/system/browser-runtime/platform-preferences", {}, [], "json"),
-        ("set_platform_browser_preferences", "设置各平台auto/chromium/firefox偏好。", "PUT", "/system/browser-runtime/platform-preferences", {"preferences": {"type": "object", "additionalProperties": {"type": "string", "enum": ["auto", "chromium", "firefox"]}}}, ["preferences"], "unwrap"),
+        ("set_platform_browser_preferences", "设置各平台浏览器：auto/chromium/firefox，或 browser:<已安装组件ID> 固定到具体项目内嵌组件（先用 list_available_browsers 取值）。", "PUT", "/system/browser-runtime/platform-preferences", {"preferences": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^(auto|chromium|firefox|browser:[A-Za-z0-9._@+-]+)$"}}}, ["preferences"], "unwrap"),
         ("get_browser_headless", "读取浏览器窗口显示设置。", "GET", "/system/browser-headless", {}, [], "json"),
         ("set_browser_headless", "设置浏览器是否隐藏窗口，下次创建浏览器生效。", "PUT", "/system/browser-headless", {"headless": B}, ["headless"], "json"),
+        ("get_storage_locations", "读取素材存储位置（一个根目录 + 视频/图片/封面三个子目录）与迁移进度。", "GET", "/system/storage-locations", {}, [], "json"),
+        ("probe_storage_location", "检查目标根目录是否可写并返回剩余空间；支持局域网 UNC 路径。", "POST", "/system/storage-locations/probe", {"root": S}, ["root"], "json"),
+        ("set_storage_locations", "更换素材根目录：校验可写后在后台新建目录、搬迁已有素材并回写路径；进度用 get_storage_locations 查看。", "PUT", "/system/storage-locations", {"root": S, "subdirs": {"type": "object", "additionalProperties": {"type": "string"}}}, ["root"], "json"),
+        ("get_publish_policy", "读取发布策略：是否允许已发布素材二次发布、发布后是否重置为待发布。", "GET", "/system/publish-policy", {}, [], "json"),
+        ("set_publish_policy", "设置发布策略（测试用）：allowRepublish 允许二次发布，resetAfterPublish 发布成功后回到待发布。", "PUT", "/system/publish-policy", {"allowRepublish": B, "resetAfterPublish": B}, [], "json"),
     ]
     specs = []
     for name, description, method, route, properties, required, encoding in definitions:

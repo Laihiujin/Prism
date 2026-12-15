@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import traceback
 import sys
 import os
@@ -14,6 +15,7 @@ from typing import Dict, Any
 from pathlib import Path
 
 from celery import Task
+from celery.exceptions import Retry
 from loguru import logger
 
 from fastapi_app.tasks.celery_app import celery_app
@@ -45,12 +47,74 @@ def _ensure_backend_on_path() -> None:
 
 _ensure_backend_on_path()
 
+# 发布不可重复执行：broker 重投同一 task_id 时只有第一次能拿到认领。
+EXECUTION_CLAIM_PREFIX = "prism:publish:claim:"
+EXECUTION_CLAIM_TTL = 30 * 86400
+# 账号忙/全局满时继续排队而不是失败：退避封顶 2 分钟，约可等 75 分钟。
+BUSY_MAX_RETRIES = 40
+
+
+def _claim_execution(task_id: str) -> bool:
+    """认领一次发布执行。已被认领返回 False；Redis 不可用时放行（与 Runtime 锁语义一致）。"""
+    from fastapi_app.cache.redis_client import get_redis
+
+    redis = get_redis()
+    if redis is None:
+        return True
+    try:
+        return bool(redis.set(f"{EXECUTION_CLAIM_PREFIX}{task_id}", "1", nx=True, ex=EXECUTION_CLAIM_TTL))
+    except Exception as e:
+        logger.error(f"[Celery] 认领任务失败 {task_id}: {e}")
+        return True
+
+
+def workspace_mismatch() -> str | None:
+    """当前进程的数据目录是否已与注册表里的活跃工作区不一致。
+
+    settings/cookie_manager 在进程启动时固定；切换工作区后若 celery 未重启，
+    任务会继续读旧工作区的账号与素材，等于把内容发到错误账号上。
+    返回不一致说明（用于失败），一致返回 None。
+    """
+    try:
+        from fastapi_app.core.config import settings
+        from fastapi_app.services import workspaces as _ws
+
+        active = str(_ws.load_registry().get("active") or "default")
+        running = str(getattr(settings, "WORKSPACE_ID", "") or "default")
+        if active and running and active != running:
+            return (
+                f"celery 进程仍在工作区 {running}，但当前活跃工作区是 {active}；"
+                "已拒绝执行以避免发布到错误工作区。请重启 prism-celery 后重试。"
+            )
+    except Exception:
+        return None
+    return None
+
+
+def _release_execution(task_id: str) -> None:
+    """尚未开始发布就要重排队时归还认领，让重试能再次执行。"""
+    from fastapi_app.cache.redis_client import get_redis
+
+    redis = get_redis()
+    if redis is None:
+        return
+    try:
+        redis.delete(f"{EXECUTION_CLAIM_PREFIX}{task_id}")
+    except Exception as e:
+        logger.error(f"[Celery] 归还认领失败 {task_id}: {e}")
+
+
+def _busy_countdown(retries: int) -> int:
+    return min(15 * 2 ** min(retries, 4), 120) + random.randint(0, 15)
+
 
 class CallbackTask(Task):
     """支持任务状态回调的基础任务类"""
 
     def on_success(self, retval, task_id, args, kwargs):
         """任务成功回调"""
+        if isinstance(retval, dict) and retval.get("duplicate_delivery"):
+            return
         if (task_state_manager.get_task_state(task_id) or {}).get("status") == "cancelled":
             return
         logger.info(f"[Celery] Task {task_id} succeeded")
@@ -154,7 +218,7 @@ class CallbackTask(Task):
                             status,
                             error_message,
                             now_beijing_iso(),
-                            now_beijing_iso() if status == "success" else None,
+                            now_beijing_iso() if status == "success" and not (isinstance(result, dict) and result.get("saved_as") in ("draft", "preview")) else None,
                             task_data_json,
                             task_id
                         )
@@ -181,7 +245,7 @@ class CallbackTask(Task):
                             5,  # 默认优先级
                             now_beijing_iso(),
                             now_beijing_iso(),
-                            now_beijing_iso() if status == "success" else None
+                            now_beijing_iso() if status == "success" and not (isinstance(result, dict) and result.get("saved_as") in ("draft", "preview")) else None
                         )
                     )
 
@@ -230,6 +294,17 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
             # max_retries=0 装饰器默认禁止重试 → 必须显式给 max_retries 覆盖；
             # 每次重投都以剩余等待时间为 countdown，重试计数只在真正到点后停止。
             raise self.retry(countdown=max(wait_s, 1), max_retries=12)
+
+    if not _claim_execution(task_id):
+        logger.warning(f"[Celery] Task {task_id} 已执行过，跳过重复投递")
+        return {"duplicate_delivery": True}
+
+    # 工作区守卫：切换工作区后若 celery 未重启，会读旧工作区的账号/素材，
+    # 等于发到错误账号。宁可失败并明确提示，也不静默发错。
+    mismatch = workspace_mismatch()
+    if mismatch:
+        logger.error(f"[Celery] Task {task_id} 工作区不一致，拒绝执行: {mismatch}")
+        raise RuntimeError(mismatch)
 
     # 更新任务状态为运行中
     task_state_manager.update_task_state(
@@ -287,7 +362,12 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
                     logger.warning(
                         f"[Celery] Task {task_id} 账号 {account_id} Runtime 忙: {e}，进入 backoff 重试"
                     )
-                    raise self.retry(exc=e, countdown=10, max_retries=5)
+                    _release_execution(task_id)
+                    raise self.retry(
+                        exc=e,
+                        countdown=_busy_countdown(self.request.retries),
+                        max_retries=BUSY_MAX_RETRIES,
+                    )
                 except RuntimeLockUnavailable as e:
                     # Redis 不可用：记录告警，按未加锁继续（避免任务失败）
                     logger.error(f"[Celery] Runtime 锁不可用: {e}")
@@ -326,10 +406,10 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
                 finally:
                     loop.close()
 
-                # 更新素材状态为已发布
+                # 草稿和手机预览不改变素材的已发布状态。
                 if result.get('cancelled'):
                     return result
-                if task_data.get('file_id'):
+                if task_data.get('file_id') and result.get('saved_as') not in ('draft', 'preview'):
                     _update_material_status(task_data)
 
                 logger.info(f"[Celery] Task {task_id} completed successfully")
@@ -344,11 +424,19 @@ def publish_single_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
                         runtime_lock["token"],
                     )
 
+    except Retry:
+        # 重排队不是失败，不能进人工任务库。
+        raise
+
     except ConcurrencyLimitException as e:
         # 并发限制异常 - 重新入队
         logger.warning(f"[Celery] Task {task_id} concurrency limited: {e}, retrying...")
-        # 延迟重试（5秒后）
-        raise self.retry(exc=e, countdown=5, max_retries=3)
+        _release_execution(task_id)
+        raise self.retry(
+            exc=e,
+            countdown=_busy_countdown(self.request.retries),
+            max_retries=BUSY_MAX_RETRIES,
+        )
 
     except Exception as e:
         logger.error(f"[Celery] Task {task_id} failed: {e}")
@@ -413,7 +501,7 @@ def publish_batch_task(self, batch_data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _update_material_status(task_data: Dict):
-    """更新素材状态为已发布"""
+    """更新素材状态；开启"发布后重置"（测试用）时保持待发布，便于二次发布。"""
     try:
         file_id = task_data.get('file_id')
         platform = task_data.get('platform')
@@ -423,6 +511,10 @@ def _update_material_status(task_data: Dict):
             return
 
         from fastapi_app.db.session import main_db_pool
+        from fastapi_app.services import publish_settings
+
+        reset = publish_settings.reset_after_publish()
+        target_status = 'pending' if reset else 'published'
 
         with main_db_pool.get_connection() as db:
             cursor = db.cursor()
@@ -430,10 +522,13 @@ def _update_material_status(task_data: Dict):
                 """UPDATE file_records
                    SET status = ?, published_at = ?, last_platform = ?, last_accounts = ?
                    WHERE id = ?""",
-                ('published', now_beijing_iso(), platform, account_id, file_id)
+                (target_status, now_beijing_iso(), platform, account_id, file_id)
             )
             db.commit()
-            logger.info(f"[Celery] Updated material status: file_id={file_id}")
+            logger.info(
+                f"[Celery] Updated material status: file_id={file_id} status={target_status}"
+                + (" (reset after publish)" if reset else "")
+            )
     except Exception as e:
         logger.error(f"[Celery] Failed to update material status: {e}")
 

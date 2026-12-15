@@ -189,6 +189,22 @@ def _find_browser_on_platform(browser_name: str, platform_key: str) -> Optional[
     return None
 
 
+def _project_only() -> bool:
+    """默认只允许项目内嵌浏览器组件（PRISM_ALLOW_LOCAL_BROWSERS=1 可放开）。"""
+    return str(os.getenv("PRISM_ALLOW_LOCAL_BROWSERS", "0")).strip().lower() not in {"1", "true", "yes", "on"}
+
+
+def _is_project_browser(path: str | None) -> bool:
+    if not path:
+        return False
+    try:
+        from tools import project_browsers
+
+        return project_browsers.is_project_executable(path)
+    except Exception:
+        return False
+
+
 def detect_browsers() -> List[BrowserInfo]:
     """Return every currently available local/managed browser in preference order."""
     env_info = load_runtime_env()
@@ -231,6 +247,22 @@ def detect_browsers() -> List[BrowserInfo]:
     playwright_path = _find_playwright_chromium()
     if playwright_path and playwright_path not in seen_paths:
         found.append(BrowserInfo(name="Managed Chromium", kind="chromium", path=playwright_path))
+
+    # 项目内组件（runtime-data/components/browsers/*）全部纳入候选
+    try:
+        from tools import project_browsers
+
+        for entry in project_browsers.installed_browsers():
+            path = str(entry["executablePath"])
+            if path not in seen_paths:
+                found.append(BrowserInfo(name=str(entry["name"]), kind=str(entry["kind"]), path=path))
+                seen_paths.add(path)
+    except Exception:
+        pass
+
+    if _project_only():
+        # 项目要求：只允许项目内嵌组件，系统浏览器与 Chrome for Testing 一律不算候选
+        found = [b for b in found if _is_project_browser(b.path)]
     return found
 
 
@@ -252,12 +284,20 @@ def get_chrome_executable() -> str:
     （兼容入口）自动检测并返回可用的浏览器可执行文件路径。
     保持历史行为：找不到时抛 FileNotFoundError。
     """
+    try:
+        from tools import project_browsers
+
+        entry = project_browsers.default_executable("chromium")
+        if entry:
+            return str(entry["executablePath"])
+    except Exception:
+        pass
     info = detect_browser()
     if info is None:
         raise FileNotFoundError(
-            "找不到可用的浏览器可执行文件！\n"
-            "请安装 Google Chrome / Microsoft Edge / Firefox / Brave / Opera / Vivaldi 等主流浏览器，\n"
-            "或设置 LOCAL_CHROME_PATH 指向已安装的浏览器。"
+            "找不到可用的项目内浏览器组件。\n"
+            "请在 设置 → 浏览器管理 下载 Chromium / Firefox 组件"
+            "（本项目不使用本机安装的浏览器，也不使用 Chrome for Testing）。"
         )
     return info.path
 
@@ -360,8 +400,9 @@ def check_browser_availability() -> dict:
             result["type"] = info.name
     else:
         result["error"] = (
-            "未检测到本机浏览器（Chrome/Edge/Firefox/Brave/Opera/Vivaldi）。\n"
-            "请安装任一主流浏览器，或设置 LOCAL_CHROME_PATH 指向已安装的浏览器。"
+            "未检测到项目内浏览器组件。\n"
+            "请在 设置 → 浏览器管理 下载 Chromium / Firefox 组件"
+            "（本项目不使用本机安装的浏览器）。"
         )
 
     return result
@@ -403,9 +444,6 @@ def _scan_repo_browsers() -> list:
                 "chromium-*/chrome-win64/chrome.exe",
                 "chromium-*/chrome-win/chrome.exe",
                 "chromium-*/chrome-linux/chrome",
-                "chrome-for-testing/chrome-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
-                "chrome-for-testing/chrome-*/chrome-win64/chrome.exe",
-                "chrome-for-testing/chrome-*/chrome-linux/chrome",
             ],
         ),
     }
@@ -418,6 +456,11 @@ def _scan_repo_browsers() -> list:
                 for p in matches:
                     p = str(Path(p).resolve())
                     if os.path.isfile(p) and p not in seen_paths:
+                        if any(
+                            part.lower().startswith(("chromium-", "chromium_headless_shell-", "chrome-for-testing"))
+                            for part in Path(p).parts
+                        ):
+                            continue
                         found.append({
                             "name": name,
                             "kind": kind,
@@ -439,7 +482,7 @@ def list_detected_browsers() -> list:
     platform_key = "mac" if env_info["is_mac"] else ("win" if env_info["is_windows"] else "linux")
 
     system = []
-    for name, spec in BROWSER_BINARIES.items():
+    for name, spec in [] if _project_only() else BROWSER_BINARIES.items():
         path = _find_browser_on_platform(name, platform_key)
         if path:
             system.append({
@@ -455,6 +498,24 @@ def list_detected_browsers() -> list:
         b["available"] = True
         repo.append(b)
 
+    try:
+        from tools import project_browsers
+
+        for entry in project_browsers.installed_browsers():
+            repo.append(
+                {
+                    "name": str(entry["name"]),
+                    "kind": str(entry["kind"]),
+                    "path": str(entry["executablePath"]),
+                    "source": "component",
+                    "available": True,
+                }
+            )
+    except Exception:
+        pass
+
+    if _project_only():
+        repo = [b for b in repo if _is_project_browser(str(b.get("path", "")))]
     return [*system, *repo]
 
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any, Callable, Dict
 
 from ._base import (
+    block_unsupported_ai_declaration,
     ToolSpec, _common_video_params, check_params, clean_tags, display_name,
-    login_params, parse_schedule, require_video_args, run_main,
+    login_params, material_label_params, parse_schedule, reject_unknown_params,
+    require_video_args, run_main,
 )
 
 NAME = "baijiahao"
@@ -14,19 +16,34 @@ NAME = "baijiahao"
 
 def _video_params() -> Dict[str, Any]:
     props = _common_video_params()
+    props["description"] = {
+        **props["description"],
+        "description": "简介。本工具还不能写入简介：传入非空会直接报错，不会静默丢弃",
+    }
+    props["thumbnail"] = {
+        **props["thumbnail"],
+        "description": "封面。本工具还不能写入封面：传入非空会直接报错，不会静默丢弃",
+    }
+    props.update(material_label_params("百家号工具还不能设置 AI 声明。"))
     return {"type": "object", "properties": props, "required": ["account_file", "file_path", "title"]}
 
 
 def _video_handler() -> Callable[..., Any]:
     async def handler(**kwargs: Any) -> Dict[str, Any]:
+        reject_unknown_params(kwargs, _video_params()["properties"], "publish_video_to_baijiahao")
+        if str(kwargs.get("description") or "").strip() or str(kwargs.get("thumbnail") or "").strip():
+            raise ValueError("百家号专用工具不会写入 description 或 thumbnail，传入非空已拒绝，不会静默丢弃")
         account_file, file_path, title = require_video_args(kwargs)
+        block_unsupported_ai_declaration(NAME, kwargs)  # 本平台还不能设置 AI 声明
         tags = clean_tags(kwargs.get("tags"))
         schedule = parse_schedule(kwargs.get("schedule"))
 
         from uploader.baijiahao_uploader.main import BaiJiaHaoVideo
         app = BaiJiaHaoVideo(title, file_path, tags, schedule, account_file)
         await run_main(app)
-        return {"success": True, "platform": NAME, "kind": "video", "message": f"{display_name(NAME)} 视频发布成功"}
+        return {"success": True, "platform": NAME, "kind": "video",
+                "platform_readback": "not_performed",
+                "message": f"{display_name(NAME)} 上传流程结束；success 不是平台回读。简介和封面本工具未写入"}
 
     return handler
 
@@ -60,9 +77,10 @@ def _check_handler() -> Callable[..., Any]:
 
 
 SPECS = [
-    ToolSpec(name="publish_video_to_baijiahao", description="发布视频到百家号。account_file 为百家号账号 cookie json 路径，file_path 为本地视频，title 为题。",
+    ToolSpec(name="publish_video_to_baijiahao", description="发布视频到百家号。account_file 为百家号账号 cookie json 路径，file_path 为本地视频，title 为题。"
+             "description 或 thumbnail 非空会直接报错。schedule 会传给上传器，页面是否采纳未经平台回读。素材标为 AI 生成时拒绝。",
              parameters=_video_params(), handler=_video_handler(), category="baijiahao_publish",
-             output_summary="向百家号发布单个视频；成功返回 success=True"),
+             output_summary="上传流程结束；success 不是平台回读。简介和封面非空会报错"),
     ToolSpec(name="login_to_baijiahao", description="登录百家号账号并写入 account_file（storage_state）。",
              parameters=login_params(), handler=_login_handler(), category="baijiahao_login",
              output_summary="登录百家号账号；成功返回 success=True"),

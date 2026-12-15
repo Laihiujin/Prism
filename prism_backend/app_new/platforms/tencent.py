@@ -1,19 +1,33 @@
 """
 Tencent (Weixin Channels) Platform Adapter - 视频号平台适配器
 
-Playwright扫码实现
-复制自: prism_backend/fastapi_app/api/v1/auth/services.py::TencentLoginService
+Playwright扫码实现。
+✅ 这是视频号扫码登录的**生产实现**（worker.py 的 PLATFORM_ADAPTERS 指向本文件）。
+
+历史来源: fastapi_app/api/v1/auth/services.py::TencentLoginService
+  —— 那份旧实现已标注为死代码，不参与任何实际链路，请勿再去修改它。
 """
 import asyncio
 import uuid
 from typing import Dict, Any
 
 from loguru import logger
-from utils.automation_provider import async_playwright, Page
+from utils.automation_provider import async_playwright, Page, TimeoutError as BrowserTimeoutError
 from myUtils.automation_context_factory import create_context_with_policy
 
 from .base import PlatformAdapter, QRCodeData, UserInfo, LoginResult, LoginStatus, risk_control_detected, scan_confirmation_visible
 from ..session_manager import tencent_session_manager
+
+
+async def _capture_qr_png(page, img) -> bytes:
+    """Capture the located QR code without waiting on the iframe reveal animation."""
+    try:
+        return await img.screenshot(type="png", animations="disabled", timeout=5000)
+    except BrowserTimeoutError:
+        box = await img.bounding_box(timeout=5000)
+        if not box or box["width"] <= 0 or box["height"] <= 0 or box["x"] < 0 or box["y"] < 0:
+            raise
+        return await page.screenshot(type="png", clip=box, animations="disabled", timeout=5000)
 
 
 class TencentAdapter(PlatformAdapter):
@@ -40,10 +54,13 @@ class TencentAdapter(PlatformAdapter):
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform=self.platform_name,
-                account_id=self.account_id,
+                account_id=None,
                 headless=self.headless,
+                force_ephemeral=True,
+                disable_proxy=True,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
-                launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
+                launch_kwargs={"args": ["--disable-blink-features=AutomationControlled"]},
+                engine_override="chromium",  # 登录二维码固定 chromium 无头，且不复用账号 profile
             )
             page = await context.new_page()
 
@@ -57,34 +74,63 @@ class TencentAdapter(PlatformAdapter):
 
             # 访问视频号平台
             login_url = "https://channels.weixin.qq.com/login.html"
-            await page.goto(login_url, timeout=60000, wait_until="domcontentloaded")
-            await asyncio.sleep(2)
+            try:
+                await page.goto(login_url, timeout=60000, wait_until="domcontentloaded")
+            except Exception as _goto_err:
+                # 页面加载中可能 ERR_ABORTED（重定向/iframe 资源中断）；页面本身仍可用，
+                # 继续找二维码，不要整次生成直接 500。
+                if "ERR_ABORTED" not in str(_goto_err):
+                    raise
+                logger.warning(f"[Tencent] goto aborted, continue: {_goto_err}")
 
-            # 二维码在微信 OAuth iframe 中。2026-08 实测当前页面为
-            # img.js_qrcode_img.web_qrcode_img，实际可见二维码为 160×160。
+            # 二维码在微信 OAuth iframe 中。goto 命中缓存时很快返回，iframe 常常先显示
+            # 「加载失败，点击重试」，不点就永远没有二维码（实测 No QR）。所以轮询等待，
+            # 找不到二维码时点一次重试，最多三轮。
+            # 2026-08 实测当前页面为 img.js_qrcode_img.web_qrcode_img，实际可见二维码为 160×160。
             # 不使用整页截图，也不以不再成立的 180px 阈值判断。
             img = None
-            for frame in page.frames:
-                try:
-                    if "open.weixin.qq.com/connect/qrconnect" not in (frame.url or ""):
-                        continue
-                    candidates = frame.locator("img.js_qrcode_img.web_qrcode_img")
-                    for index in range(await candidates.count()):
-                        candidate = candidates.nth(index)
-                        if await candidate.is_visible():
-                            img = candidate
-                            break
+            for _attempt in range(3):
+                deadline = asyncio.get_event_loop().time() + 12
+                while asyncio.get_event_loop().time() < deadline:
+                    for frame in page.frames:
+                        try:
+                            if "open.weixin.qq.com/connect/qrconnect" not in (frame.url or ""):
+                                continue
+                            candidates = frame.locator("img.js_qrcode_img.web_qrcode_img")
+                            for index in range(await candidates.count()):
+                                candidate = candidates.nth(index)
+                                if await candidate.is_visible():
+                                    img = candidate
+                                    break
+                            if img is not None:
+                                break
+                        except Exception:
+                            continue
                     if img is not None:
                         break
-                except Exception:
-                    continue
+                    await asyncio.sleep(1)
+                if img is not None:
+                    break
+                clicked = False
+                for retry_text in ("加载失败，点击重试", "点击重试"):
+                    try:
+                        retry_loc = page.get_by_text(retry_text, exact=False)
+                        if await retry_loc.count():
+                            await retry_loc.first.click(timeout=5000)
+                            clicked = True
+                            logger.info("[Tencent] QR iframe failed, clicked retry")
+                            break
+                    except Exception:
+                        continue
+                if not clicked:
+                    await asyncio.sleep(2)
 
             if img is None:
                 raise RuntimeError("No WeChat Channels QR code image found")
 
             # 将已精确定位的二维码元素转为 data URL。微信的 img src 是相对
             # /connect/qrcode/... 路径；元素截图可避免前端跨域/相对路径问题。
-            png = await img.screenshot(type="png")
+            png = await _capture_qr_png(page, img)
             import base64
             b64 = base64.b64encode(png).decode("utf-8")
 
@@ -117,6 +163,12 @@ class TencentAdapter(PlatformAdapter):
         context = session["context"]
 
         try:
+            from .tencent_selection import account_choices
+            choices = await account_choices(page)
+            if choices:
+                session['login_scan_reported'] = True
+                return LoginResult(status=LoginStatus.RISK_CONTROL, message="请选择要登录的视频号",
+                                   verification={"stage": "account_selection", "accounts": choices})
             cookies_list = await context.cookies()
 
             # 检查关键Cookie
@@ -124,18 +176,16 @@ class TencentAdapter(PlatformAdapter):
                 if not session.get("login_scan_reported"):
                     session["login_scan_reported"] = True
                     return LoginResult(status=LoginStatus.SCANNED, message="已扫码，正在同步账号")
-                # ⚠️ 关键修复：登录成功后主动导航到 /platform 页面，确保能看到 finder-uid-copy 元素
-                logger.info(f"[Tencent] Login detected, navigating to platform page")
-                try:
-                    await page.goto("https://channels.weixin.qq.com/platform", timeout=10000, wait_until="domcontentloaded")
-                    await asyncio.sleep(2)  # 等待页面加载
-                except Exception as e:
-                    logger.warning(f"[Tencent] Navigate to platform failed: {e}")
-
-                cookies_dict = {c["name"]: c["value"] for c in cookies_list}
-
-                # 提取用户信息
+                # Scan cookies identify the WeChat session, not the selected
+                # Channels account. Keep the user's selection page intact.
                 user_info = await self._extract_user_info(page, cookies_list)
+                selected_id = str(user_info.user_id or "").strip()
+                if not selected_id or selected_id.isdigit():
+                    return LoginResult(status=LoginStatus.SCANNED, message="已扫码，正在读取视频号账号信息")
+
+                # Selection may issue new cookies; persist the selected session.
+                cookies_list = await context.cookies()
+                cookies_dict = {c["name"]: c["value"] for c in cookies_list}
 
                 try:
                     full_state = await context.storage_state()
@@ -143,7 +193,7 @@ class TencentAdapter(PlatformAdapter):
                     logger.error(f"[Tencent] storage_state failed: {e}")
                     full_state = None
 
-                await self.cleanup_session(session_id)
+                # The worker publishes the result before cleaning up the browser.
 
                 logger.info(f"[Tencent] Login confirmed: finder_username={user_info.user_id}")
 
@@ -196,6 +246,16 @@ class TencentAdapter(PlatformAdapter):
         except Exception as e:
             logger.warning(f"[Tencent] Cleanup failed: {e}")
 
+    async def sms_action(self, session_id, action, code=None, account_choice=None):
+        if action != 'select_account':
+            raise ValueError('请选择要登录的视频号')
+        session = tencent_session_manager.get_session(session_id)
+        if not session:
+            raise ValueError('登录会话已过期，请重新扫码')
+        from .tencent_selection import select_account
+        await select_account(session['page'], account_choice)
+        return {"success": True, "message": "已选择视频号，正在同步账号"}
+
     async def supports_api_login(self) -> bool:
         return False  # 需要Playwright
 
@@ -206,11 +266,28 @@ class TencentAdapter(PlatformAdapter):
         try:
             # 等待页面完全加载
             try:
-                await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                await page.wait_for_load_state("domcontentloaded", timeout=1000)
             except Exception:
                 pass
-            await asyncio.sleep(1)
             user_info = UserInfo()
+
+            # The platform may hide the finder ID in its dashboard DOM. Read
+            # the selected identity through the existing browser session.
+            try:
+                response = await page.context.request.get(
+                    "https://channels.weixin.qq.com/cgi-bin/mmfinderassistant-bin/auth/auth_data",
+                    headers={"Referer": "https://channels.weixin.qq.com/"},
+                    timeout=2500,
+                )
+                payload = await response.json()
+                if isinstance(payload, dict) and payload.get("ret") == 0:
+                    selected = (payload.get("data") or {}).get("finderUser") or {}
+                    selected_id = selected.get("username") or selected.get("finderUsername")
+                    if isinstance(selected_id, str) and selected_id.strip() and not selected_id.isdigit():
+                        return UserInfo(user_id=selected_id.strip(), name=selected.get("nickname") or selected_id.strip(),
+                                        avatar=selected.get("headImgUrl") or "", extra={"finder_username": selected_id.strip()})
+            except Exception:
+                pass  # Pending selection and older platform versions use DOM fallback.
 
             # 调试：记录当前页面URL
             logger.info(f"[Tencent] Current page URL: {page.url}")
@@ -221,9 +298,9 @@ class TencentAdapter(PlatformAdapter):
                 for selector in ['xpath=//span[@id="finder-uid-copy"]', '.finder-uniq-id-wrap span', '#finder-uid-copy']:
                     try:
                         logger.debug(f"[Tencent] Trying selector: {selector}")
-                        elem = await page.wait_for_selector(selector, timeout=3000)
+                        elem = await page.query_selector(selector)
                         if elem:
-                            user_id_text = await elem.inner_text()
+                            user_id_text = await elem.evaluate("el => (el.getAttribute('data-clipboard-text') || el.textContent || '').trim()")
                             logger.info(f"[Tencent] Found DOM element text: {user_id_text}")
                             if user_id_text and user_id_text.strip():
                                 user_info.user_id = user_id_text.strip()
@@ -340,7 +417,7 @@ class TencentAdapter(PlatformAdapter):
             # 方法3: 从Cookie提取（最后兜底，注意这些是数字ID不是真正的finder_username）
             if not user_info.user_id:
                 for c in cookies_list:
-                    if c["name"] in ["wxuin", "uin", "finder_username"]:
+                    if c["name"] == "finder_username":
                         user_info.user_id = c["value"]
                         user_info.extra = {"finder_username": c["value"]}
                         logger.warning(f"[Tencent] Fallback to cookie (may be numeric ID): {user_info.user_id}")

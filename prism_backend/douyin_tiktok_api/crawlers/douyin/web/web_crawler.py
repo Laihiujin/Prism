@@ -36,8 +36,10 @@
 import asyncio  # 异步I/O
 import os  # 系统操作
 import time  # 时间操作
-from urllib.parse import urlencode, quote  # URL编码
+from urllib.parse import urlencode, quote, unquote  # URL编码
 import yaml  # 配置文件
+from http.cookies import SimpleCookie
+from crawlers.douyin.web import websign
 
 # 基础爬虫客户端和抖音API端点
 from crawlers.base_crawler import BaseCrawler
@@ -67,6 +69,12 @@ with open(f"{path}/config.yaml", "r", encoding="utf-8") as f:
     config = yaml.safe_load(f)
 
 
+class DouyinLoginStateRequired(ValueError):
+    code = "login_state_incomplete"
+    recovery = {"action": "sync_douyin_http_login_state", "collector": "http",
+                "missing_cookie": "uifid"}
+
+
 class DouyinWebCrawler:
 
     def __init__(self):
@@ -75,6 +83,33 @@ class DouyinWebCrawler:
     async def set_account_cookie(self, cookie: str):
         """Use account credentials without mutating shared YAML configuration."""
         self.cookie_override = cookie
+
+    @staticmethod
+    def _signed_web_endpoint(endpoint: str, params: dict, headers: dict):
+        """Complete the protected HTTP request using only this account's jar.
+
+        Port the upstream native web-signing layer, not its browser identity
+        pool. Never invent UIFID, reuse another account, or change shared YAML.
+        """
+        jar = SimpleCookie()
+        jar.load(headers.get("Cookie", ""))
+        cookies = {name: morsel.value for name, morsel in jar.items()}
+        uifid = websign.pick_uifid(cookies)
+        if not uifid:
+            raise DouyinLoginStateRequired(
+                "该抖音账号保存的登录态缺少 UIFID，平台会返回 HTTP 403；"
+                "请先同步该账号已有 Profile 的登录态，确实掉线再重新登录；视频采集仍使用 HTTP")
+        params = dict(params)
+        # Do not send a global/import-time token belonging to another session.
+        params["msToken"] = cookies.get("msToken", "")
+        bogus = unquote(BogusManager.ab_model_2_endpoint(params, headers["User-Agent"]))
+        pairs = [(str(k), str(v)) for k, v in params.items()]
+        pairs.append(("a_bogus", bogus))
+        fp = cookies.get(websign.VERIFY_FP_COOKIE)
+        if fp:
+            pairs.extend((name, fp) for name in websign.VERIFY_FP_PARAMS)
+        query, _, signed_headers = websign.sign(pairs, uifid)
+        return f"{endpoint}?{query}", {**headers, **signed_headers}
 
     # 从配置文件中获取抖音的请求头
     async def get_douyin_headers(self):
@@ -92,53 +127,21 @@ class DouyinWebCrawler:
 
     "-------------------------------------------------------handler接口列表-------------------------------------------------------"
 
-    # 获取单个作品数据
+    # 获取单个作品数据：原 HTTP 库 + 完整的每账号原生签名。
     async def fetch_one_video(self, aweme_id: str):
-        # 获取抖音的实时Cookie
         kwargs = await self.get_douyin_headers()
-        # 创建一个基础爬虫
-        base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
-        async with base_crawler as crawler:
-            # 创建一个作品详情的BaseModel参数
-            params = PostDetail(aweme_id=aweme_id)
-            # 生成一个作品详情的带有加密参数的Endpoint
-            # 2024年6月12日22:41:44 由于XBogus加密已经失效，所以不再使用XBogus加密参数，转移至a_bogus加密参数。
-            # endpoint = BogusManager.xb_model_2_endpoint(
-            #     DouyinAPIEndpoints.POST_DETAIL, params.dict(), kwargs["headers"]["User-Agent"]
-            # )
+        endpoint, headers = self._signed_web_endpoint(
+            DouyinAPIEndpoints.POST_DETAIL, PostDetail(aweme_id=aweme_id).model_dump(), kwargs["headers"])
+        async with BaseCrawler(proxies=kwargs["proxies"], crawler_headers=headers) as crawler:
+            return await crawler.fetch_get_json(endpoint)
 
-            # 生成一个作品详情的带有a_bogus加密参数的Endpoint
-            params_dict = params.dict()
-            params_dict["msToken"] = ''
-            a_bogus = BogusManager.ab_model_2_endpoint(params_dict, kwargs["headers"]["User-Agent"])
-            endpoint = f"{DouyinAPIEndpoints.POST_DETAIL}?{urlencode(params_dict)}&a_bogus={a_bogus}"
-
-            response = await crawler.fetch_get_json(endpoint)
-        return response
-
-    # 获取用户发布作品数据
+    # 获取用户发布作品数据：不使用浏览器采集，也不共享账号身份。
     async def fetch_user_post_videos(self, sec_user_id: str, max_cursor: int, count: int):
         kwargs = await self.get_douyin_headers()
-        base_crawler = BaseCrawler(proxies=kwargs["proxies"], crawler_headers=kwargs["headers"])
-        async with base_crawler as crawler:
-            params = UserPost(sec_user_id=sec_user_id, max_cursor=max_cursor, count=count)
-            # endpoint = BogusManager.xb_model_2_endpoint(
-            #     DouyinAPIEndpoints.USER_POST, params.dict(), kwargs["headers"]["User-Agent"]
-            # )
-            # response = await crawler.fetch_get_json(endpoint)
-
-            # 生成一个用户发布作品数据的带有a_bogus加密参数的Endpoint
-            params_dict = params.dict()
-            from http.cookies import SimpleCookie
-            account_cookies = SimpleCookie()
-            account_cookies.load(kwargs["headers"].get("Cookie", ""))
-            if "msToken" in account_cookies:
-                params_dict["msToken"] = account_cookies["msToken"].value
-            a_bogus = BogusManager.ab_model_2_endpoint(params_dict, kwargs["headers"]["User-Agent"])
-            endpoint = f"{DouyinAPIEndpoints.USER_POST}?{urlencode(params_dict)}&a_bogus={a_bogus}"
-
-            response = await crawler.fetch_get_json(endpoint)
-        return response
+        params = UserPost(sec_user_id=sec_user_id, max_cursor=max_cursor, count=count).model_dump()
+        endpoint, headers = self._signed_web_endpoint(DouyinAPIEndpoints.USER_POST, params, kwargs["headers"])
+        async with BaseCrawler(proxies=kwargs["proxies"], crawler_headers=headers) as crawler:
+            return await crawler.fetch_get_json(endpoint)
 
     # 获取用户喜欢作品数据
     async def fetch_user_like_videos(self, sec_user_id: str, max_cursor: int, count: int):

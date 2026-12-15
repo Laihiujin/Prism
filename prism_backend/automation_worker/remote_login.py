@@ -31,14 +31,12 @@ async def focused_input(page):
             let e = document.activeElement;
             while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
             if (!e || !(e.matches('input,textarea') || e.isContentEditable)) return null;
-            e.scrollIntoView({block:'nearest', inline:'nearest'});
             const r=e.getBoundingClientRect();
             return {x:r.x,y:r.y,width:r.width,height:r.height};
         }''')
         if box:
             if frame != page.main_frame:
                 element = await frame.frame_element()
-                await element.scroll_into_view_if_needed()
                 outer = await element.bounding_box()
                 if not outer:
                     continue
@@ -65,13 +63,54 @@ def login_page(session, sid):
 
 async def viewport_frame(session, sid):
     page = login_page(session, sid)
-    if session.get('pointer_down') and asyncio.get_running_loop().time() - session.get('pointer_at', 0) > 5:
-        await page.mouse.up()
-        session['pointer_down'] = False
-    focus = await focused_input(page)
-    size = await page.evaluate('({width:innerWidth,height:innerHeight})')
-    image = await page.screenshot(type='jpeg', quality=65, full_page=False)
-    return {**size, 'focus': focus, 'image': 'data:image/jpeg;base64,' + base64.b64encode(image).decode()}
+    encoded = None
+    ctx = getattr(page, 'context', None)
+    browser = getattr(ctx, 'browser', None)
+    engine = getattr(getattr(browser, 'browser_type', None), 'name', None)
+    if ctx is not None and engine in (None, 'chromium') and callable(getattr(ctx, 'new_cdp_session', None)):
+        cdp = None
+        try:
+            async with asyncio.timeout(2.4):
+                cdp = await ctx.new_cdp_session(page)
+                captured = await cdp.send('Page.captureScreenshot', {
+                    'format': 'jpeg', 'quality': 65, 'captureBeyondViewport': False,
+                })
+                encoded = captured.get('data')
+        except Exception:
+            pass  # Firefox or a closing Chromium target can fall back to the native screenshot.
+        finally:
+            if cdp is not None:
+                try:
+                    await asyncio.wait_for(cdp.detach(), 0.3)
+                except Exception:
+                    pass
+    if not encoded:
+        try:
+            image = await page.screenshot(type='jpeg', quality=65, full_page=False, scale='css', timeout=2400)
+        except Exception:
+            if page.is_closed():
+                raise HTTPException(410, '浏览器窗口已关闭，请重新打开会话') from None
+            raise HTTPException(503, '浏览器未能生成画面（页面截图超时或失败），请稍候或重新打开会话') from None
+        encoded = base64.b64encode(image).decode()
+    try:
+        size = await asyncio.wait_for(page.evaluate('({width:innerWidth,height:innerHeight})'), .35)
+    except Exception:
+        # Navigation can hang evaluation while the browser can still paint a frame.
+        size = getattr(page, 'viewport_size', None)
+        if not size:
+            from io import BytesIO
+            from PIL import Image
+            with Image.open(BytesIO(base64.b64decode(encoded))) as image:
+                size = {'width': image.width, 'height': image.height}
+        return {**size, 'focus': None, 'image': 'data:image/jpeg;base64,' + encoded}
+    try:
+        if session.get('pointer_down') and asyncio.get_running_loop().time() - session.get('pointer_at', 0) > 5:
+            await asyncio.wait_for(page.mouse.up(), .15)
+            session['pointer_down'] = False
+        focus = await asyncio.wait_for(focused_input(page), .35)
+    except Exception:
+        focus = None
+    return {**size, 'focus': focus, 'image': 'data:image/jpeg;base64,' + encoded}
 
 async def pointer_input(session, sid, event):
     page = login_page(session, sid)
@@ -105,9 +144,57 @@ async def pointer_input(session, sid, event):
     return {'success': True}
 
 
+# 抖音 2026-11 现行页面：真码是 img[alt="二维码"]（512x512 data:image/png），
+# #animate_qrcode_container 里只有「扫一扫」示意图，旧选择器在该容器上等不到码。
+DOUYIN_QR_JS = """() => {
+  const ok = (src) => src && (src.startsWith('data:image') || src.startsWith('http'));
+  for (const img of document.querySelectorAll('img')) {
+    const alt = img.getAttribute('aria-label') || img.getAttribute('alt') || '';
+    const src = img.getAttribute('src') || '';
+    if (/二维码|qrcode|qr\\s*code/i.test(alt) && ok(src)) return src;
+  }
+  const scope = document.querySelector(
+    '#douyin_login_comp_scan_code, #douyin_login_comp_scan_code_container, ' +
+    '#animate_qrcode_container, #douyin-login-new-id') || document.body;
+  const cands = [];
+  for (const img of scope.querySelectorAll('img')) {
+    const src = img.getAttribute('src') || '';
+    if (!ok(src)) continue;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (w >= 150 && h >= 150 && Math.abs(w - h) <= w * 0.25) cands.push({src, area: w * h});
+  }
+  if (cands.length) { cands.sort((a, b) => b.area - a.area); return cands[0].src; }
+  return '';
+}"""
+
+
+def _browser_closed(exc):
+    """浏览器/上下文已被关闭：不是选择器问题，重试同会话没有意义。"""
+    msg = str(exc).lower()
+    return ('has been closed' in msg or 'target closed' in msg
+            or 'browser has been closed' in msg or 'context or browser' in msg)
+
+
+async def _douyin_qr_image(page):
+    """抖音：直接在页面里取二维码 img 的 src（data URL），拿不到返回空串。"""
+    for frame in page.frames:
+        try:
+            src = await frame.evaluate(DOUYIN_QR_JS)
+        except Exception:
+            continue
+        if src:
+            return src
+    return ""
+
+
 async def qrcode_image(session, sid):
     """Read the current QR without reloading or navigating the login page."""
     page = login_page(session, sid)
+    if session.get('platform') == 'douyin':
+        src = await _douyin_qr_image(page)
+        if src:
+            return {'qr_image': src}
     selector = 'img[alt="Scan me!"], img[aria-label="二维码"], img[alt*="二维码"], img[alt="qrcode"], img[src*="qrcode"], .qrcode img, #animate_qrcode_container img, .login-scan-box img, .login-scan-box canvas, .qrcode canvas, canvas[id*="qrcode"], canvas[class*="qrcode"], img.js_qrcode_img.web_qrcode_img'
     for frame in page.frames:
         candidates = frame.locator(selector)
@@ -133,6 +220,16 @@ async def refresh_qrcode(session, sid):
     try:
         page = login_page(session, sid)
         await page.reload(wait_until='domcontentloaded', timeout=20000)
+        # 抖音先走宽匹配（旧选择器在该平台等不到码）；命中就不必截图元素。
+        if session.get('platform') == 'douyin':
+            for _ in range(20):
+                src = await _douyin_qr_image(page)
+                if src:
+                    qr = QRCodeData(session_id=sid, qr_url=page.url, qr_image=src, expires_in=300)
+                    session['qr_data'] = qr
+                    session['expires_in'] = 3600
+                    return {'session_id': sid, 'qr_url': qr.qr_url, 'qr_image': src, 'expires_in': 300}
+                await asyncio.sleep(0.5)
         selector = 'img[alt="Scan me!"], img[aria-label="二维码"], img[alt*="二维码"], img[src*="qrcode"], .qrcode img, .login-scan-box img, .login-scan-box canvas, #animate_qrcode_container img, .qrcode canvas, canvas[id*="qrcode"], canvas[class*="qrcode"]'
         if session.get('platform') in ('tiktok', 'youtube'):
             image = 'data:image/png;base64,' + base64.b64encode(await page.screenshot(type='png')).decode()

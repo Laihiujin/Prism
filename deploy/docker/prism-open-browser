@@ -1,0 +1,184 @@
+#!/bin/bash
+# 从虚拟电脑停靠栏打开浏览器。
+#
+# 用项目内 Chrome（不允许系统浏览器），独立开发用 profile：不导入任何账号态，
+# 也不和 worker 的账号 profile 抢锁。窗口直接渲染在这块 :99 上，所以 VNC 里能看到。
+#
+# 沙箱：这里**不再写 --no-sandbox**。容器以 root 运行时 Chromium 会拒绝
+# 带沙箱启动，正确做法是降到普通用户（PRISM_DESKTOP_RUN_UID，默认 1500）再启动，
+# 沙箱才是真的开着。降权失败才退回 --no-sandbox（否则窗口根本打不开），
+# 并且把原因写进日志，不静默降级。
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:99}"
+export XAUTHORITY="${XAUTHORITY:-/desktop-secrets/Xauthority}"
+
+RUNTIME="${PRISM_RUNTIME_DATA_DIR:-/app/runtime-data}"
+RUN_UID="${PRISM_DESKTOP_RUN_UID:-1500}"
+
+find_chrome() {
+  local candidate
+  for candidate in "$RUNTIME"/components/browsers/google-chrome-linux/versions/*/opt/google/chrome/chrome \
+                   "$RUNTIME"/components/browsers/chromium/versions/*/chrome-linux/chrome \
+                   "$RUNTIME"/components/browsers/fingerprint-chromium/versions/*/*/chrome; do
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+CHROME="$(find_chrome)" || {
+  # 没有浏览器组件时给出可见反馈，而不是静默什么也不发生。
+  if command -v xmessage >/dev/null 2>&1; then
+    xmessage -center "找不到项目内浏览器组件；请先在 设置 → 浏览器管理 下载。" &
+  fi
+  echo "no project browser component found under $RUNTIME/components/browsers" >&2
+  exit 1
+}
+
+# 停靠栏图标：项目内 Chrome 自带 product_logo_*.png，但没装进系统图标主题，
+# 直接写 Icon=google-chrome 会找不到而画成白块。把组件里的图标装到 hicolor，
+# 这样 Plank / .desktop 的 Icon=google-chrome 才能命中原版彩色图标。
+install -d /usr/share/icons/hicolor/128x128/apps 2>/dev/null || true
+chrome_dir="$(dirname "$CHROME")"
+for size in 48 64 128 256; do
+  src="$chrome_dir/product_logo_${size}.png"
+  if [ -f "$src" ]; then
+    install -d "/usr/share/icons/hicolor/${size}x${size}/apps" 2>/dev/null || true
+    install -m 0644 "$src" "/usr/share/icons/hicolor/${size}x${size}/apps/google-chrome.png" 2>/dev/null || true
+  fi
+done
+# 刷新图标缓存；失败不影响启动
+command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+
+PROFILE="${PRISM_DESKTOP_PROFILE:-/tmp/prism-desktop-chrome-profile}"
+mkdir -p "$PROFILE"
+LAUNCH=("$CHROME")
+if (( $# == 0 )); then
+  set -- chrome://newtab/
+fi
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_ROOT="${PRISM_APP_ROOT:-/app}"
+DUAL_LAUNCHER=""
+for cand in "$RUNTIME/components/prism-launch-dual-collectors.cjs" \
+            "$SCRIPT_DIR/prism-launch-dual-collectors.cjs" \
+            "$APP_ROOT/deploy/docker/prism-launch-dual-collectors.cjs"; do
+  if [ -r "$cand" ]; then
+    DUAL_LAUNCHER="$cand"
+    break
+  fi
+done
+NODE_BIN=""
+for cand in /opt/node/bin/node /usr/local/bin/node /usr/bin/node; do
+  if [ -x "$cand" ]; then
+    NODE_BIN="$cand"
+    break
+  fi
+done
+if [ "${PRISM_USE_INTERNAL_COLLECTOR:-0}" = 1 ]; then
+  collector_root=/var/lib/prism-bot-desktop/collector-original-v1.2.1
+  collector_launcher=/var/lib/prism-bot-desktop/launch-hermes-original-collector.cjs
+  if [ ! -r "$collector_root/manifest.json" ] || [ ! -r "$collector_launcher" ]; then
+    echo 'Internal collector is not staged for this desktop' >&2
+    exit 1
+  fi
+  LAUNCH=(/opt/node/bin/node "$collector_launcher" "$CHROME" "$collector_root")
+elif [ -n "$NODE_BIN" ] && [ -n "$DUAL_LAUNCHER" ]; then
+  ext_list=""
+  if [ -r "$RUNTIME/components/prism-creator-collector-v1.2.1/manifest.json" ]; then
+    ext_list="${ext_list:+${ext_list},}$RUNTIME/components/prism-creator-collector-v1.2.1"
+  fi
+  for cand in "$RUNTIME/components/prism-creator-collector" \
+              "$APP_ROOT/tools/prism-creator-collector"; do
+    if [ -r "$cand/manifest.json" ]; then
+      ext_list="${ext_list:+${ext_list},}${cand}"
+      break
+    fi
+  done
+  if [ -n "$ext_list" ]; then
+    LAUNCH=("$NODE_BIN" "$DUAL_LAUNCHER" "$CHROME" "$ext_list")
+  fi
+fi
+
+# 与 ProkBot 的 box-chrome 保持一致的实用旗标：
+# --start-maximized 让窗口铺满虚拟屏；--enable-unsafe-swiftshader 让无 GPU 的
+# Xvfb 上 WebGL 可用（否则很多站点直接判定环境异常）。
+ARGS=(
+  --disable-dev-shm-usage
+  --password-store=basic
+  --no-first-run
+  --no-default-browser-check
+  --hide-crash-restore-bubble
+  --start-maximized
+  --class=prism-chrome
+  --use-gl=angle
+  --use-angle=swiftshader
+  --enable-unsafe-swiftshader
+  --user-data-dir="$PROFILE"
+)
+
+# 以 root 跑时降到普通用户，沙箱才可用；降权不可行才退回 --no-sandbox。
+#
+# 降权后沙箱能不能真的起来，取决于容器是否给了 user namespace
+# （security_opt: seccomp=unconfined）。只按 uid 判断会误判：zygote 会
+# “failed to move to new namespaces” 直接退出，用户点了浏览器没反应。
+# 所以这里**真启动一次**探测，失败就退回 --no-sandbox 让窗口至少能开。
+SANDBOX_READY=0
+if [ "$(id -u)" = "0" ] && command -v setpriv >/dev/null 2>&1; then
+  # 容器重建后这个用户可能不存在（镜像里没有预建），这里补建一次。
+  if ! getent passwd "$RUN_UID" >/dev/null 2>&1; then
+    useradd -m -u "$RUN_UID" prism 2>/dev/null || true
+  fi
+  if getent passwd "$RUN_UID" >/dev/null 2>&1; then
+    RUN_USER="$(getent passwd "$RUN_UID" | cut -d: -f1)"
+    HOME_DIR="$(getent passwd "$RUN_UID" | cut -d: -f6)"
+    mkdir -p "$HOME_DIR/.config" 2>/dev/null || true
+    # 这一步以 root 执行，mkdir 建出来的目录归 root，普通用户写不进去；
+    # crashpad 会因 HOME/.config 不可写而报 "chrome_crashpad_handler: --database
+    # is required" 直接卡死。所以建完必须 chown。
+    chown -R "$RUN_UID:$RUN_UID" "$HOME_DIR" "$PROFILE" 2>/dev/null || true
+    # 桌面容器的 Xauthority 是 root 0600，普通用户读不到，先拷一份。
+    if [ -f "$XAUTHORITY" ]; then
+      cp -f "$XAUTHORITY" "$HOME_DIR/.Xauthority" 2>/dev/null || true
+      chown "$RUN_UID:$RUN_UID" "$HOME_DIR/.Xauthority" 2>/dev/null || true
+      [ -r "$HOME_DIR/.Xauthority" ] && export XAUTHORITY="$HOME_DIR/.Xauthority"
+    fi
+
+    # 真启动探测：带沙箱起一个临时窗口，活着说明命名空间可用。
+    # 用固定名字的日志文件（覆盖写）而非常规清空目录；`rm -rf` 在容器里
+    # 碰到刚被 chrome 打开的目录偶尔会 "Directory not empty" 直接中断脚本。
+    PROBE_PROFILE=/tmp/.prism-sandbox-probe-$$
+    PROBE_LOG=/tmp/.prism-sandbox-probe.log
+    : >"$PROBE_LOG"
+    mkdir -p "$PROBE_PROFILE"
+    chown -R "$RUN_UID:$RUN_UID" "$PROBE_PROFILE" 2>/dev/null || true
+    setpriv --reuid="$RUN_UID" --regid="$RUN_UID" --init-groups -- \
+      env HOME="$HOME_DIR" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
+      "$CHROME" --user-data-dir="$PROBE_PROFILE" --no-first-run \
+      --no-default-browser-check --disable-dev-shm-usage \
+      --window-size=200,200 about:blank >"$PROBE_LOG" 2>&1 &
+    probe_pid=$!
+    sleep 6
+    if kill -0 "$probe_pid" 2>/dev/null \
+       && ! grep -qi 'failed to move to new namespace\|Zygote process exited prematurely\|sandboxing failed' "$PROBE_LOG"; then
+      SANDBOX_READY=1
+    fi
+    kill "$probe_pid" 2>/dev/null || true
+    wait "$probe_pid" 2>/dev/null || true
+    rm -rf "$PROBE_PROFILE" 2>/dev/null || true
+
+    if [ "$SANDBOX_READY" = "1" ]; then
+      echo "[prism-open-browser] 降权到 $RUN_USER($RUN_UID) 启动，沙箱保持开启"
+      exec setpriv --reuid="$RUN_UID" --regid="$RUN_UID" --init-groups -- \
+        env HOME="$HOME_DIR" "${LAUNCH[@]}" "${ARGS[@]}" "$@"
+    fi
+    echo "[prism-open-browser] 降权后沙箱仍不可用（容器缺 user namespace），退回 --no-sandbox" >&2
+    echo "[prism-open-browser] 修复：给 desktop 服务加 security_opt: seccomp=unconfined" >&2
+  fi
+fi
+
+echo "[prism-open-browser] 无法降权（uid=$(id -u)），退回 --no-sandbox 启动" >&2
+exec "${LAUNCH[@]}" --no-sandbox "${ARGS[@]}" "$@"

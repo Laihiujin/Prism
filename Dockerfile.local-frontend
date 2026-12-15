@@ -1,0 +1,15 @@
+# 本地增量镜像：复用本机已有的应用镜像作底座，只替换前端构建产物。
+# 用途：Docker Hub / GitHub 拉取受限时，把新版 Next standalone 产物烘进现有镜像。
+# 用法：
+#   docker build -f Dockerfile.local-frontend \
+#     --build-arg FRONTEND_STAGE=<本地前端阶段镜像> \
+#     --build-arg BASE_IMAGE=prism-docker-dev:browser-fix \
+#     -t prism-docker-dev:<新标签> .
+ARG FRONTEND_STAGE
+ARG BASE_IMAGE
+FROM ${FRONTEND_STAGE} AS frontend
+
+FROM ${BASE_IMAGE}
+COPY --from=frontend /src/prism_frontend/.next/standalone /opt/frontend
+COPY --from=frontend /src/prism_frontend/.next/static /opt/frontend-static
+COPY --from=frontend /src/prism_frontend/public /opt/frontend-public

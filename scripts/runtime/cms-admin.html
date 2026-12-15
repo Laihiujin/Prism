@@ -1,20 +1,637 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prism CMS</title>
-<style nonce="__NONCE__">*{box-sizing:border-box}body{margin:0;background:#08090b;color:#eee;font:14px system-ui,sans-serif}main{max-width:1000px;margin:0 auto;padding:40px 24px}header,.row{display:flex;justify-content:space-between;align-items:center;gap:18px}header{margin-bottom:30px}h1{font-size:28px;margin:0 0 8px}h2{font-size:18px;margin:0 0 20px}.muted,small{color:#a0a2ad;line-height:1.7}.badge{border:1px solid #2b2b2b;padding:6px 10px;border-radius:8px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}section{padding:26px;background:#111216;border:1px solid #2b2b2b;border-radius:14px}.wide{grid-column:1/-1}.row{padding:12px 0;border-bottom:1px solid #2b2b2b}.row:last-child{border-bottom:0}input,select,button{font:inherit;border:1px solid #2b2b2b;border-radius:7px;padding:10px;background:#08090b;color:#eee}input[type=checkbox]{width:18px;height:18px;accent-color:#ddd}input[type=password]{width:100%;margin-bottom:12px}button{cursor:pointer;background:#202127}button:disabled{opacity:.5}#notice{padding:16px 20px;border:1px solid #6a5224;border-radius:10px;background:#241d10;color:#e8cc92;margin-bottom:22px}#message{min-height:24px;color:#94e2b1;white-space:pre-wrap}.link{display:block;word-break:break-all;padding:12px 0;color:#c3c9f7}#channels{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}#channels label{display:flex;align-items:center;gap:9px}.password{max-width:500px}a{color:#c3c9f7}@media(max-width:650px){.grid{grid-template-columns:1fr}#channels{grid-template-columns:1fr 1fr}.row{align-items:flex-start}header{align-items:flex-start}}</style></head>
-<body><main><header><div><h1>Prism CMS</h1><span class="muted">运行配置与访问安全</span></div><div><a href="/">返回主页</a> <span id="mode" class="badge">正在读取模式</span> <button id="logout">退出登录</button></div></header><div id="notice" hidden>当前入口已连接公网。请妥善保管链接并使用独立长密码；开发模式下的配置修改会作用于当前开发实例。</div><p id="message" role="status"></p>
-<div class="grid"><section class="wide"><h2>访问与安全</h2><label class="row"><span>公域网络连接<br><small>开启后生成 HTTPS 访问链接，仍须密码验证</small></span><input id="publicEnabled" type="checkbox"></label><span id="publicUrl" class="link"></span><label class="row"><span>安全提醒<br><small>显示公网访问与当前运行模式提醒</small></span><input id="securityReminder" type="checkbox"></label><small>密码保护整个工作台。登录后可使用主页、账号、素材及其他应用功能。</small></section>
-<section><h2>浏览器与登录</h2><label class="row"><span>抖音登录模式</span><select id="loginMode"><option value="browser">浏览器（正式）</option><option id="experimental" value="http">HTTP（仅开发测试）</option></select></label><label class="row"><span>后台无头浏览器</span><input id="headless" type="checkbox"></label><p class="muted">生产模式仅允许浏览器登录。无头设置在下次启动浏览器时生效。</p></section>
-<section><h2>更改访问密码</h2><form id="passwordForm" class="password"><input id="currentPassword" type="password" autocomplete="current-password" placeholder="当前密码" aria-label="当前密码" required><input id="newPassword" type="password" autocomplete="new-password" placeholder="新密码（至少 6 位）" aria-label="新密码" minlength="6" maxlength="128" required><button>保存密码并重新登录</button></form></section>
-<section class="wide"><h2>平台渠道</h2><p class="muted">勾选的平台在账号、发布和统计页面中隐藏，账号数据保留。</p><div id="channels"></div></section></div></main>
-<script nonce="__NONCE__">
-let statusData={};let channels=[];const $=id=>document.getElementById(id);const message=(text,error=false)=>{$('message').textContent=text;$('message').style.color=error?'#fca5a5':'#94e2b1'};
-async function api(url,method='GET',body){const response=await fetch(url,{method,headers:{'Content-Type':'application/json','X-CMS-CSRF':statusData.csrf||''},...(body?{body:JSON.stringify(body)}:{})});if(response.status===401){location.replace('/login');throw Error('会话已过期')}const data=await response.json();if(!response.ok)throw Error(data.error||data.detail||'操作失败');return data}
-async function refreshStatus(){statusData=await api('/api/cms/status');$('mode').textContent=statusData.mode==='production'?'生产模式 · 安装包':'开发模式 · 源码启动';$('experimental').disabled=statusData.mode==='production';$('publicEnabled').checked=statusData.publicEnabled;$('securityReminder').checked=statusData.securityReminder;$('notice').hidden=!statusData.securityReminder||!statusData.publicEnabled;$('notice').textContent='当前入口已连接公网。请妥善保管链接并使用独立长密码。'+(statusData.mode==='production'?'当前为安装包生产实例，配置会直接作用于生产服务。':'当前为源码开发实例，配置修改会作用于当前开发服务。');$('publicUrl').textContent=statusData.publicEnabled?(statusData.publicUrl||'正在建立公网连接…'):'公网连接已关闭'}
-async function saveSecurity(){try{await api('/api/cms/security','PUT',{publicEnabled:$('publicEnabled').checked,securityReminder:$('securityReminder').checked});await refreshStatus();message('访问安全设置已保存')}catch(error){message(error.message,true);await refreshStatus()}}
-function drawChannels(){$('channels').replaceChildren();for(const item of channels){const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.checked=item.hidden;input.addEventListener('change',async()=>{const old=item.hidden;item.hidden=input.checked;try{const data=await api('/api/cms/channels/visibility','PUT',{hidden:channels.filter(c=>c.hidden).map(c=>c.alias)});channels=data.platforms;drawChannels();message('平台渠道设置已保存')}catch(error){item.hidden=old;input.checked=old;message(error.message,true)}});label.append(input,document.createTextNode(item.name));$('channels').append(label)}}
-$('publicEnabled').addEventListener('change',saveSecurity);$('securityReminder').addEventListener('change',saveSecurity);
-$('headless').addEventListener('change',async()=>{try{await api('/api/cms/headless','PUT',{headless:$('headless').checked});message('无头设置已保存，下次启动浏览器生效')}catch(error){message(error.message,true)}});
-$('loginMode').addEventListener('change',async()=>{try{await api('/api/cms/login-mode','PUT',{mode:$('loginMode').value});message('登录模式已保存，重启后端后生效')}catch(error){message(error.message,true)}});
-$('logout').addEventListener('click',async()=>{await api('/auth/logout','POST',{});location.replace('/login')});
-$('passwordForm').addEventListener('submit',async event=>{event.preventDefault();try{await api('/api/cms/password','PUT',{currentPassword:$('currentPassword').value,newPassword:$('newPassword').value});location.replace('/login')}catch(error){message(error.message,true)}});
-(async()=>{try{await refreshStatus();const [mode,headless,platforms]=await Promise.all([api('/api/cms/login-mode'),api('/api/cms/headless'),api('/api/cms/channels')]);$('loginMode').value=mode.mode;$('headless').checked=headless.headless;channels=platforms.platforms||[];drawChannels()}catch(error){message(error.message,true)}})();setInterval(()=>refreshStatus().catch(()=>{}),15000);
-</script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Prism · Admin</title>
+  <style nonce="__NONCE__">
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; background: #000000; color: #fafafa; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 32px;
+      border-bottom: 1px solid #1a1a1a;
+      background: #000000;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      letter-spacing: 0.12em;
+    }
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border: 1px solid #2b2b2b;
+      border-radius: 4px;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      color: #ffffff;
+    }
+    .brand-sep { color: #3f3f46; }
+    .brand-sub { color: #71717a; }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .nav-link, .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 34px;
+      padding: 0 14px;
+      border: 1px solid #262626;
+      border-radius: 4px;
+      background: #0a0a0a;
+      color: #d4d4d8;
+      font-size: 13px;
+      text-decoration: none;
+      cursor: pointer;
+      transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+    }
+    .nav-link:hover, .btn:hover { border-color: #52525b; color: #ffffff; background: #141416; }
+    .btn-primary {
+      background: #ffffff;
+      color: #000000;
+      border-color: #ffffff;
+      font-weight: 600;
+    }
+    .btn-primary:hover { background: #e4e4e7; color: #000000; border-color: #e4e4e7; }
+    .badge-mode {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: #a1a1aa;
+      padding: 5px 10px;
+      border: 1px solid #1f1f22;
+      border-radius: 4px;
+      background: #09090b;
+    }
+
+    main {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 36px 32px 64px;
+      flex: 1;
+    }
+    .page-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      margin-bottom: 28px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid #1a1a1a;
+    }
+    .kicker {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      color: #71717a;
+      margin-bottom: 6px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 26px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+    }
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 13px;
+      color: #71717a;
+    }
+    #message {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #a1a1aa;
+      min-height: 18px;
+    }
+    #notice {
+      padding: 12px 16px;
+      border: 1px solid #3f321a;
+      border-radius: 4px;
+      background: #141008;
+      color: #e8cc92;
+      font-size: 13px;
+      margin-bottom: 20px;
+    }
+
+    .section {
+      border: 1px solid #1f1f22;
+      border-radius: 6px;
+      background: #070709;
+      margin-bottom: 20px;
+      overflow: hidden;
+    }
+    .section-head {
+      padding: 18px 22px;
+      border-bottom: 1px solid #1a1a1a;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+    .section-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: #fafafa;
+      margin: 0;
+    }
+    .section-desc {
+      font-size: 12.5px;
+      color: #71717a;
+      margin: 4px 0 0;
+    }
+    .section-body { padding: 18px 22px; }
+
+    /* Sleek iOS/Linear monochrome toggle switch */
+    .switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+      gap: 10px;
+      user-select: none;
+    }
+    .switch input {
+      position: absolute;
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .switch-track {
+      width: 40px;
+      height: 22px;
+      border-radius: 999px;
+      background: #1c1c20;
+      border: 1px solid #2e2e34;
+      position: relative;
+      transition: background 0.16s ease, border-color 0.16s ease;
+    }
+    .switch-track::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #71717a;
+      transition: transform 0.16s ease, background 0.16s ease;
+    }
+    .switch input:checked + .switch-track {
+      background: #ffffff;
+      border-color: #ffffff;
+    }
+    .switch input:checked + .switch-track::after {
+      transform: translateX(18px);
+      background: #000000;
+    }
+    .switch-label {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #a1a1aa;
+      min-width: 34px;
+    }
+
+    /* Workspace rows */
+    .ws-table {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ws-row {
+      display: grid;
+      grid-template-columns: 1.4fr 0.7fr 0.8fr auto;
+      align-items: center;
+      gap: 16px;
+      padding: 15px 18px;
+      border: 1px solid #1f1f22;
+      border-radius: 4px;
+      background: #000000;
+      transition: border-color 0.12s ease;
+    }
+    .ws-row:hover { border-color: #333338; }
+    .ws-row.is-disabled { opacity: 0.55; }
+    .ws-name-wrap { display: flex; align-items: center; gap: 10px; }
+    .ws-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 1px;
+      background: #3f3f46;
+      flex: none;
+    }
+    .ws-row.is-enabled .ws-dot { background: #ffffff; }
+    .ws-name { font-size: 14px; font-weight: 600; color: #ffffff; }
+    .ws-id {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: #71717a;
+      padding: 2px 7px;
+      border: 1px solid #222226;
+      border-radius: 3px;
+    }
+    .ws-stat {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #a1a1aa;
+    }
+    .ws-pill {
+      display: inline-block;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 3px;
+      border: 1px solid #26262b;
+      color: #a1a1aa;
+    }
+    .ws-pill.custom { color: #ffffff; border-color: #52525b; background: #141418; }
+    .ws-controls { display: flex; align-items: center; gap: 14px; justify-content: flex-end; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+    .setting-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding: 13px 0;
+      border-bottom: 1px solid #161619;
+    }
+    .setting-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .setting-row:first-child { padding-top: 0; }
+    .setting-title { font-size: 13.5px; color: #e4e4e7; font-weight: 500; }
+    .setting-sub { font-size: 12px; color: #71717a; margin-top: 3px; }
+    select, input[type="password"] {
+      height: 36px;
+      padding: 0 11px;
+      border: 1px solid #26262b;
+      border-radius: 4px;
+      background: #000000;
+      color: #fafafa;
+      font: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+    select:focus, input[type="password"]:focus { border-color: #ffffff; }
+    .pwd-form { display: flex; flex-direction: column; gap: 10px; }
+    .channels-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+    .ch-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border: 1px solid #1f1f22;
+      border-radius: 4px;
+      background: #000000;
+      font-size: 13px;
+      color: #d4d4d8;
+    }
+    .link-val {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #a1a1aa;
+      margin-top: 6px;
+      word-break: break-all;
+    }
+    @media (max-width: 820px) {
+      .grid-2, .channels-grid { grid-template-columns: 1fr; }
+      .ws-row { grid-template-columns: 1fr; }
+      .ws-controls { justify-content: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">P</div>
+      <span>PRISM</span>
+      <span class="brand-sep">/</span>
+      <span class="brand-sub">ADMIN CONSOLE</span>
+    </div>
+    <div class="nav-actions">
+      <a class="nav-link" href="/">返回工作台</a>
+      <a class="nav-link" href="/login?switch=1">切换工作区</a>
+      <span id="mode" class="badge-mode">LOADING</span>
+      <button id="logout" class="btn" type="button">退出</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="page-head">
+      <div>
+        <div class="kicker">PRISM / WORKSPACE GOVERNANCE &amp; SECURITY</div>
+        <h1>工作区与跨组协作管理</h1>
+        <p class="subtitle">统一控制各业务组工作区的开启状态、独立登录隔离与运行环境配置。</p>
+      </div>
+      <div id="message" role="status"></div>
+    </div>
+
+    <div id="notice" hidden>当前入口已连接公网，请使用独立高强度密码保护各业务工作区。</div>
+
+    <section class="section">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">工作区开关与跨组登录隔离</h2>
+          <p class="section-desc">开启隔离后，各业务组需在登录页选择对应工作区并输入独立密码进入，数据与官号完全隔离。</p>
+        </div>
+        <label class="switch">
+          <input id="workspaceLoginEnabled" type="checkbox" />
+          <span class="switch-track"></span>
+          <span id="wsGateLabel" class="switch-label">OFF</span>
+        </label>
+      </div>
+      <div class="section-body">
+        <div id="wsList" class="ws-table"><span class="setting-sub">正在加载工作区…</span></div>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">运行与公网访问</h2>
+            <p class="section-desc">浏览器模式与公网安全门禁设置</p>
+          </div>
+        </div>
+        <div class="section-body">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">公域网络连接</div>
+              <div class="setting-sub">生成 HTTPS 访问入口（需配合密码登录）</div>
+              <div id="publicUrl" class="link-val"></div>
+            </div>
+            <label class="switch">
+              <input id="publicEnabled" type="checkbox" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">后台无头浏览器</div>
+              <div class="setting-sub">无界面模式运行自动化任务，下次启动生效</div>
+            </div>
+            <label class="switch">
+              <input id="headless" type="checkbox" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">抖音登录方式</div>
+              <div class="setting-sub">生产环境固定使用真实浏览器内核</div>
+            </div>
+            <select id="loginMode">
+              <option value="browser">浏览器（正式）</option>
+              <option id="experimental" value="http">HTTP（开发测试）</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">默认管理密码</h2>
+            <p class="section-desc">用于未单独设置密码的工作区及后台管理校验</p>
+          </div>
+        </div>
+        <div class="section-body">
+          <form id="passwordForm" class="pwd-form">
+            <input id="currentPassword" type="password" autocomplete="current-password" placeholder="当前默认密码" required />
+            <input id="newPassword" type="password" autocomplete="new-password" placeholder="新密码（至少 6 位）" minlength="6" maxlength="128" required />
+            <button class="btn btn-primary" type="submit" style="margin-top:6px;">更新默认密码</button>
+          </form>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">平台渠道可见性</h2>
+          <p class="section-desc">开启表示在工作台展示该平台，关闭仅隐藏入口不删除任何历史数据。</p>
+        </div>
+      </div>
+      <div class="section-body">
+        <div id="channels" class="channels-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <script nonce="__NONCE__">
+    let statusData = {};
+    let channels = [];
+    let workspaces = [];
+    const $ = id => document.getElementById(id);
+    const showMsg = (text, isErr = false) => {
+      $('message').textContent = text;
+      $('message').style.color = isErr ? '#fca5a5' : '#86efac';
+    };
+
+    async function api(url, method = 'GET', body) {
+      const response = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-CMS-CSRF': statusData.csrf || '' },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      if (response.status === 401) { location.replace('/login'); throw Error('会话已过期'); }
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || data.detail || '操作失败');
+      return data;
+    }
+
+    async function refreshStatus() {
+      statusData = await api('/api/cms/status');
+      $('mode').textContent = statusData.mode === 'production' ? 'PRODUCTION' : 'LOCAL WORKBENCH';
+      $('experimental').disabled = statusData.mode === 'production';
+      $('publicEnabled').checked = !!statusData.publicConfigured;
+      $('workspaceLoginEnabled').checked = !!statusData.workspaceLoginEnabled;
+      $('wsGateLabel').textContent = statusData.workspaceLoginEnabled ? 'ON' : 'OFF';
+      $('notice').hidden = !statusData.securityReminder || !statusData.publicEnabled;
+      $('publicUrl').textContent = statusData.publicEnabled ? statusData.publicUrl : '公网通道未开启';
+    }
+
+    async function refreshWorkspaces() {
+      const data = await api('/api/cms/workspaces');
+      $('workspaceLoginEnabled').checked = !!data.workspaceLoginEnabled;
+      $('wsGateLabel').textContent = data.workspaceLoginEnabled ? 'ON' : 'OFF';
+      workspaces = data.workspaces || [];
+      drawWorkspaces();
+    }
+
+    function drawWorkspaces() {
+      const box = $('wsList');
+      box.replaceChildren();
+      for (const ws of workspaces) {
+        const row = document.createElement('div');
+        row.className = 'ws-row ' + (ws.enabled ? 'is-enabled' : 'is-disabled');
+
+        const nameWrap = document.createElement('div');
+        nameWrap.className = 'ws-name-wrap';
+        const dot = document.createElement('span'); dot.className = 'ws-dot';
+        const name = document.createElement('span'); name.className = 'ws-name'; name.textContent = ws.name;
+        const idTag = document.createElement('span'); idTag.className = 'ws-id'; idTag.textContent = ws.id;
+        nameWrap.append(dot, name, idTag);
+
+        const stat = document.createElement('div');
+        stat.className = 'ws-stat';
+        stat.textContent = `${ws.accounts || 0} 个官号${ws.in_use ? ' · ACTIVE' : ''}`;
+
+        const pillWrap = document.createElement('div');
+        const pill = document.createElement('span');
+        pill.className = 'ws-pill' + (ws.hasPassword ? ' custom' : '');
+        pill.textContent = ws.hasPassword ? '独立密码已设' : '沿用默认密码';
+        pillWrap.append(pill);
+
+        const controls = document.createElement('div');
+        controls.className = 'ws-controls';
+
+        const pwBtn = document.createElement('button');
+        pwBtn.type = 'button';
+        pwBtn.className = 'btn';
+        pwBtn.textContent = '设置密码';
+        pwBtn.addEventListener('click', async () => {
+          const pw = window.prompt(`为工作区「${ws.name}」设置独立访问密码（至少 6 位）：`);
+          if (!pw) return;
+          try {
+            await api('/api/cms/workspaces/password', 'PUT', { workspaceId: ws.id, password: pw });
+            await refreshWorkspaces();
+            showMsg(`SAVED · ${ws.name} 独立密码已更新`);
+          } catch (e) { showMsg(e.message, true); }
+        });
+
+        const sw = document.createElement('label');
+        sw.className = 'switch';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = !!ws.enabled;
+        const track = document.createElement('span'); track.className = 'switch-track';
+        const lbl = document.createElement('span'); lbl.className = 'switch-label'; lbl.textContent = ws.enabled ? '开启' : '关闭';
+        cb.addEventListener('change', async () => {
+          ws.enabled = cb.checked;
+          await saveWorkspaceConfig();
+        });
+        sw.append(cb, track, lbl);
+
+        controls.append(pwBtn, sw);
+        row.append(nameWrap, stat, pillWrap, controls);
+        box.append(row);
+      }
+    }
+
+    async function saveWorkspaceConfig() {
+      try {
+        const disabledWorkspaces = workspaces.filter(w => !w.enabled).map(w => w.id);
+        await api('/api/cms/workspaces/config', 'PUT', {
+          workspaceLoginEnabled: $('workspaceLoginEnabled').checked,
+          disabledWorkspaces,
+        });
+        await refreshWorkspaces();
+        showMsg('SAVED · 跨组工作区配置已生效');
+      } catch (e) {
+        showMsg(e.message, true);
+        await refreshWorkspaces();
+      }
+    }
+
+    function drawChannels() {
+      const box = $('channels');
+      box.replaceChildren();
+      for (const item of channels) {
+        const card = document.createElement('div');
+        card.className = 'ch-item';
+        const name = document.createElement('span');
+        name.textContent = item.name;
+        const sw = document.createElement('label');
+        sw.className = 'switch';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = !item.hidden;
+        const track = document.createElement('span'); track.className = 'switch-track';
+        cb.addEventListener('change', async () => {
+          const prev = item.hidden;
+          item.hidden = !cb.checked;
+          try {
+            const data = await api('/api/cms/channels/visibility', 'PUT', { hidden: channels.filter(c => c.hidden).map(c => c.alias) });
+            channels = data.platforms;
+            drawChannels();
+            showMsg('SAVED · 平台可见性已更新');
+          } catch (e) {
+            item.hidden = prev;
+            drawChannels();
+            showMsg(e.message, true);
+          }
+        });
+        sw.append(cb, track);
+        card.append(name, sw);
+        box.append(card);
+      }
+    }
+
+    $('workspaceLoginEnabled').addEventListener('change', saveWorkspaceConfig);
+    $('publicEnabled').addEventListener('change', async () => {
+      try {
+        await api('/api/cms/security', 'PUT', { publicEnabled: $('publicEnabled').checked });
+        await refreshStatus();
+        showMsg('SAVED · 公网访问设置已更新');
+      } catch (e) { showMsg(e.message, true); await refreshStatus(); }
+    });
+    $('headless').addEventListener('change', async () => {
+      try { await api('/api/cms/headless', 'PUT', { headless: $('headless').checked }); showMsg('SAVED · 无头设置已保存'); }
+      catch (e) { showMsg(e.message, true); }
+    });
+    $('loginMode').addEventListener('change', async () => {
+      try { await api('/api/cms/login-mode', 'PUT', { mode: $('loginMode').value }); showMsg('SAVED · 登录模式已保存'); }
+      catch (e) { showMsg(e.message, true); }
+    });
+    $('logout').addEventListener('click', async () => { await api('/auth/logout', 'POST', {}); location.replace('/login'); });
+    $('passwordForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api('/api/cms/password', 'PUT', { currentPassword: $('currentPassword').value, newPassword: $('newPassword').value });
+        location.replace('/login');
+      } catch (err) { showMsg(err.message, true); }
+    });
+
+    (async () => {
+      try {
+        await refreshStatus();
+        const [mode, headless, platforms] = await Promise.all([
+          api('/api/cms/login-mode'),
+          api('/api/cms/headless'),
+          api('/api/cms/channels'),
+          refreshWorkspaces(),
+        ]);
+        $('loginMode').value = mode.mode;
+        $('headless').checked = headless.headless;
+        channels = platforms.platforms || [];
+        drawChannels();
+      } catch (e) { showMsg(e.message, true); }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# 容器里由 bash 执行的脚本必须是 LF：Windows 检出后带 CRLF 会让 bash 报
+# "unexpected end of file" 或吞掉参数（本项目出现过多次）。只固定这些脚本，
+# 不覆盖整个仓库，避免无关文件被批量改写。
+*.sh                   text eol=lf
+deploy/docker/*        text eol=lf

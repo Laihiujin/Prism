@@ -48,18 +48,34 @@ export function BrowserViewport({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     let cancelled = false
+    let unavailable = false
     let timer: ReturnType<typeof setTimeout>
     const controller = new AbortController()
     const refresh = async () => {
       try {
         const response = await fetch(`${backendBaseUrl}/api/v1/auth/qrcode/view/${encodeURIComponent(sessionId)}`, { signal: controller.signal, cache: "no-store" })
-        if (!response.ok) throw new Error("浏览器会话已结束或画面暂不可用，请重新打开创作者中心或开始登录。")
-        const next = await response.json() as Frame
-        if (!cancelled) { setFrame(next); if (!failed.current) setError("") }
+        if (cancelled) return
+        const body = await response.json().catch(() => null)
+        if (cancelled) return
+        if (!response.ok) {
+          const reason = [body?.detail, body?.message, body?.error].find(value => typeof value === "string" && value.trim())
+          if ([404, 409, 410].includes(response.status)) {
+            unavailable = true
+            dragging.current = false
+            failed.current = true
+            setFrame(null)
+            setError(reason || "浏览器会话已失效，请重新打开创作者中心或开始登录。")
+            return
+          }
+          throw new Error(reason || ("画面服务请求失败（HTTP " + response.status + "），正在重试。"))
+        }
+        const next = body as Frame | null
+        if (!next || typeof next.image !== "string" || !next.image) throw new Error("画面服务未返回有效图像，正在重试。")
+        if (!cancelled) { failed.current = false; setFrame(next); setError("") }
       } catch (problem) {
-        if (!cancelled) setError(problem instanceof Error ? problem.message : "画面连接失败")
+        if (!cancelled) setError(problem instanceof TypeError ? "登录画面连接中断，正在重连。" : problem instanceof Error ? problem.message : "画面连接失败")
       } finally {
-        if (!cancelled) timer = setTimeout(refresh, 750)
+        if (!cancelled && !unavailable) timer = setTimeout(refresh, 750)
       }
     }
     void refresh()
@@ -101,8 +117,8 @@ export function BrowserViewport({ sessionId }: { sessionId: string }) {
 
   return <div className="w-full space-y-2 rounded-xl border border-border p-3">
     <p className="text-sm font-semibold">远程浏览器实时画面</p>
-    <p className="text-xs text-muted-foreground">点击、拖动、滚轮和键盘均可操作网页。中文或多行文字可在下方输入后发送。蓝框标出网页当前聚焦的输入框。</p>
-    {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    <p className="text-xs text-muted-foreground">点击、拖动、滚轮和键盘均可操作网页。中文或多行文字可在下方输入后发送。蓝框标出网页当前聚焦的输入框。无头会话仅在这里操作，不会出现在 VNC 桌面。</p>
+    {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : !frame ? <p role="status" className="text-xs">正在等待浏览器首帧…</p> : null}
     <button type="button" className="text-xs underline" onClick={() => { setZoom(value => !value); setPan(!zoom) }}>{zoom ? "恢复大小" : "放大画面"}</button>
     {zoom && <button type="button" className="ml-4 text-xs underline" onClick={() => setPan(value => !value)}>{pan ? "切换为操作网页" : "切换为移动画面"}</button>}
     {zoom && <p className="text-xs text-muted-foreground">{pan ? "拖动画面可查看放大后的任意位置；需要点击网页时切换为操作网页。" : "当前手势会操作远程网页。"}</p>}
@@ -140,6 +156,6 @@ export function BrowserViewport({ sessionId }: { sessionId: string }) {
       onPointerUp={event => { if (panStart.current) { panStart.current = null; event.currentTarget.releasePointerCapture(event.pointerId); return }; if (!dragging.current) return; latestMove.current = null; send("up", position(event)); dragging.current = false; event.currentTarget.releasePointerCapture(event.pointerId) }}
       onPointerCancel={event => { if (panStart.current) { panStart.current = null; return }; latestMove.current = null; send("cancel", position(event)); dragging.current = false }}
     />{frame.focus && <div ref={focusMarker} aria-label="网页当前输入位置" className="pointer-events-none absolute rounded outline outline-2 outline-blue-500"
-      style={{ left: `${100 * frame.focus.x / frame.width}%`, top: `${100 * frame.focus.y / frame.height}%`, width: `${100 * frame.focus.width / frame.width}%`, height: `${100 * frame.focus.height / frame.height}%` }} />}</div></div> : <p role="status" className="text-xs">正在连接浏览器画面…</p>}
+      style={{ left: `${100 * frame.focus.x / frame.width}%`, top: `${100 * frame.focus.y / frame.height}%`, width: `${100 * frame.focus.width / frame.width}%`, height: `${100 * frame.focus.height / frame.height}%` }} />}</div></div> : !error && <p role="status" className="text-xs">正在连接浏览器画面…</p>}
   </div>
 }

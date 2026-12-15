@@ -397,6 +397,15 @@ class KSBaseUploader(BaseVideoUploader):
         return True
 
 
+def _kuaishou_description_box_text(title: str, desc: str) -> str:
+    """快手只有一个描述框：标题与定稿描述分行填写，不改写描述原文。"""
+    title_text = str(title or "")
+    desc_text = str(desc or "")
+    if desc_text and title_text and desc_text != title_text:
+        return f"{title_text}\n{desc_text}"
+    return desc_text or title_text
+
+
 class KSVideo(KSBaseUploader):
     def __init__(
         self,
@@ -431,6 +440,10 @@ class KSVideo(KSBaseUploader):
         self.file_path = str(self.validate_video_file(self.file_path))
         if self.thumbnail_path:
             self.thumbnail_path = str(self.validate_image_file(self.thumbnail_path))
+        if len(self.tags or []) > 3:
+            raise ValueError(
+                f"快手最多 3 个话题，当前 {len(self.tags)} 个，不会自动截断：{self.tags}"
+            )
 
     async def handle_upload_error(self, page: Page):
         # 委托共享模块：上传失败触发重新上传（best-effort，默认 selection 与快手一致）
@@ -482,6 +495,15 @@ class KSVideo(KSBaseUploader):
             )
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
+        if self.preview_only or self.save_draft:
+            async def block_ks_publish(route):
+                req = route.request
+                url = (req.url or "").lower()
+                if req.method == "POST" and any(k in url for k in ("publish", "submit", "post/create", "photo/publish")):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await context.route("**/*", block_ks_publish)
 
         upload_success = False
         try:
@@ -510,10 +532,10 @@ class KSVideo(KSBaseUploader):
             await page.keyboard.press("Backspace")
             await page.keyboard.press("Control+KeyA")
             await page.keyboard.press("Delete")
-            await page.keyboard.type(self.desc or self.title)
+            await page.keyboard.type(_kuaishou_description_box_text(self.title, self.desc))
             await page.keyboard.press("Enter")
 
-            for index, tag in enumerate(self.tags[:3], start=1):
+            for index, tag in enumerate(self.tags, start=1):
                 kuaishou_logger.info(_msg("🏷️", f"小人正在添加第 {index} 个话题: #{tag}"))
                 await page.keyboard.type(f"#{tag} ")
                 await asyncio.sleep(2)
@@ -593,6 +615,8 @@ class KSNote(KSBaseUploader):
         publish_strategy: str | None = None,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        preview_only: bool = False,
+        save_draft: bool = False,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -605,11 +629,19 @@ class KSNote(KSBaseUploader):
         self.note = note or ""
         self.title = title or (self.note[:20] if self.note else "")
         self.tags = tags or []
+        self.preview_only = bool(preview_only)
+        self.save_draft = bool(save_draft)
+        self.preview_result: dict | None = None
+        self.draft_result: dict | None = None
 
     async def validate_upload_args(self):
         await self.validate_base_args()
         if not self.title or not str(self.title).strip():
             raise ValueError("快手图文上传时，title 是必须的")
+        if len(self.tags or []) > 3:
+            raise ValueError(
+                f"快手最多 3 个话题，当前 {len(self.tags)} 个，不会自动截断：{self.tags}"
+            )
         if not self.image_paths:
             raise ValueError("快手图文上传时，图片是必须的")
 
@@ -648,7 +680,7 @@ class KSNote(KSBaseUploader):
         await page.keyboard.type(self.note)
         await page.keyboard.press("Enter")
 
-        for index, tag in enumerate(self.tags[:3], start=1):
+        for index, tag in enumerate(self.tags, start=1):
             kuaishou_logger.info(_msg("��️", f"小人正在添加第 {index} 个话题: #{tag}"))
             await page.keyboard.type(f"#{tag} ")
             await asyncio.sleep(2)
@@ -680,6 +712,62 @@ class KSNote(KSBaseUploader):
 
         if self.publish_strategy == KUAISHOU_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time(page, self.publish_date)
+
+        if self.preview_only or self.save_draft:
+            import time as _time
+            from fastapi_app.core.config import settings as _settings
+
+            shot_dir = Path(_settings.DATA_DIR) / "preview_shots"
+            shot_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = shot_dir / f"kuaishou_note_{'draft' if self.save_draft else 'preview'}_{int(_time.time())}.png"
+            try:
+                await page.screenshot(path=str(shot_path), full_page=True)
+            except Exception:
+                shot_path = None
+            readback = await page.evaluate(
+                """() => {
+                    const editor = document.querySelector('[contenteditable="true"], textarea');
+                    return {
+                        url: location.href,
+                        body_text: editor ? ((editor.value ?? editor.innerText) || '').trim() : '',
+                        has_publish_button: Array.from(document.querySelectorAll('button, div, span')).some(el => (el.innerText || '').trim() === '发布'),
+                    };
+                }"""
+            )
+            if self.preview_only:
+                self.preview_result = {
+                    "success": True,
+                    "platform": "kuaishou",
+                    "kind": "note",
+                    "preview_only": True,
+                    "published": False,
+                    "publish_clicked": False,
+                    "image_count": len(self.image_paths),
+                    "expected": {"title": self.title, "note": self.note, "tags": list(self.tags)},
+                    "readback": readback,
+                    "screenshot": str(shot_path) if shot_path else "",
+                    "message": "快手图文预览完成，已停在「发布」前，未点击发布",
+                }
+                return
+
+            draft_btn = page.locator("button:has-text('存草稿'), button:has-text('保存草稿'), button:has-text('暂存')").first
+            if not await draft_btn.count():
+                raise RuntimeError("快手图文页未找到「存草稿 / 保存草稿」按钮，已停止且未发布")
+            await draft_btn.click()
+            await asyncio.sleep(2)
+            self.draft_result = {
+                "success": True,
+                "platform": "kuaishou",
+                "kind": "note",
+                "saved_as": "draft",
+                "published": False,
+                "publish_clicked": False,
+                "image_count": len(self.image_paths),
+                "readback": readback,
+                "screenshot": str(shot_path) if shot_path else "",
+                "message": "快手图文已点击存草稿，未发布",
+            }
+            return
 
         while True:
             try:
@@ -718,6 +806,15 @@ class KSNote(KSBaseUploader):
             )
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
+        if self.preview_only or self.save_draft:
+            async def block_ks_publish(route):
+                req = route.request
+                url = (req.url or "").lower()
+                if req.method == "POST" and any(k in url for k in ("publish", "submit", "post/create", "photo/publish")):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await context.route("**/*", block_ks_publish)
 
         upload_success = False
         try:

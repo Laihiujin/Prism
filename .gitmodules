@@ -1,3 +1,0 @@
-[submodule "syn_backend/biliup"]
-	path = prism_backend/biliup
-	url = https://github.com/biliup/biliup.git

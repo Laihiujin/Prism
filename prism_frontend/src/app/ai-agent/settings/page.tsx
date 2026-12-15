@@ -15,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { API_ENDPOINTS } from "@/lib/env"
+import { isLanHost } from "@/lib/lan-host"
 import { resolveRuntimeBackendBase } from "@/lib/runtime-backend"
 
 type HermesRuntime = {
@@ -136,8 +137,13 @@ export default function HermesSettingsPage() {
     }
   }, [])
 
-  const dashboardUrl = runtime?.dashboard_url || "http://127.0.0.1:9119"
-  const webuiUrl = runtime?.webui_url || "http://127.0.0.1:9131"
+  const isPublicAccess = typeof window !== "undefined" && !isLanHost(window.location.hostname)
+  const dashboardUrl = isPublicAccess
+    ? `${window.location.origin}/hermes-dashboard`
+    : runtime?.dashboard_url || "http://127.0.0.1:9119"
+  const webuiUrl = isPublicAccess
+    ? `${window.location.origin}/_hermes-webui`
+    : runtime?.webui_url || "http://127.0.0.1:9131"
 
   const cliCommand = useMemo(() => {
     if (runtime?.wrapper_path) {

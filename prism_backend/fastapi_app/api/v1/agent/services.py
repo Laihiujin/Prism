@@ -21,7 +21,7 @@ class AgentService:
         self.scripts_dir.mkdir(parents=True, exist_ok=True)
 
         # 初始化脚本数据库
-        self.db_path = Path(settings.BASE_DIR) / "db" / "agent_scripts.db"
+        self.db_path = Path(settings.DATA_DIR) / "db" / "agent_scripts.db"  # 跟随当前工作区
         self._init_database()
 
     def _init_database(self):
@@ -245,7 +245,7 @@ class AgentService:
         from myUtils.task_queue_manager import TaskQueueManager
 
         # 获取任务队列管理器
-        task_db_path = Path(settings.BASE_DIR) / "db" / "task_queue.db"
+        task_db_path = Path(settings.DATA_DIR) / "db" / "task_queue.db"  # 跟随当前工作区
         task_manager = TaskQueueManager(db_path=str(task_db_path))
 
         tasks_created = 0

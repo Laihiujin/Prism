@@ -33,9 +33,9 @@ def build_browser_args() -> Dict[str, Any]:
         "headless": False,
         "args": [
             "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            # 禁用地理位置相关功能
+            # 沙箱不再在这里写死：由 with_chromium_sandbox 决定。
+            # Windows 关闭沙箱（驱动追加恰好一份 --no-sandbox）；macOS 与
+            # 具备 user namespace 的 Linux 开启沙箱，args 里不放关闭标记。
             "--disable-features=Geolocation",
             "--disable-geolocation",
         ],
@@ -49,32 +49,24 @@ def build_browser_args() -> Dict[str, Any]:
             "--proxy-bypass-list=*",
         ])
 
-    # 自动配置 Chrome 路径（支持相对路径）
-    # 优先使用配置文件中的 LOCAL_CHROME_PATH
-    try:
-        from config.conf import LOCAL_CHROME_PATH, APP_ROOT
-        if LOCAL_CHROME_PATH:
-            chrome_path = Path(str(LOCAL_CHROME_PATH))
+    # 只允许项目内浏览器组件（禁止系统 Chrome/Edge；Chrome for Testing 已禁用）
+    from tools import project_browsers
 
-            # 如果是相对路径，从项目根目录解析（BASE_DIR.parent）
-            if not chrome_path.is_absolute():
-                # BASE_DIR 是 prism_backend，需要上一级到项目根目录
-                chrome_path = APP_ROOT / chrome_path
+    entry = project_browsers.default_executable("chromium")
+    executable = entry["executablePath"] if entry else None
+    if executable:
+        args["executable_path"] = executable
+    # 沙箱开关统一收口：可用时 chromium_sandbox=True 并去掉关闭标记；
+    # 不可用时 chromium_sandbox=False，由驱动追加恰好一份 --no-sandbox。
+    # 以 root 运行且沙箱可用时还要降权，否则 Chromium 直接拒绝启动。
+    from myUtils.launch_sandbox import prepare_chromium_launch
 
-            if chrome_path.is_file():
-                args["executable_path"] = str(chrome_path.resolve())
-                print(f"✅ 已加载Chrome")
-            else:
-                print(f"⚠️ LOCAL_CHROME_PATH 路径无效: {LOCAL_CHROME_PATH}")
-        else:
-            print("ℹ️ LOCAL_CHROME_PATH 未配置，将使用 Playwright 默认的 Chromium")
-    except Exception as e:
-        print(f"⚠️ 加载 LOCAL_CHROME_PATH 配置失败: {e}")
-
-    from tools.browser_provider_registry import active_provider_executable
-    active = active_provider_executable("chromium")
-    if active:
-        args["executable_path"] = str(active)
+    args, effective_exe = prepare_chromium_launch(
+        args, executable_path=executable or "", profile_dir=args.get("user_data_dir")
+    )
+    args["executable_path"] = effective_exe or executable
+    if not executable:
+        args.pop("executable_path", None)
     return args
 
 
@@ -94,9 +86,8 @@ def build_firefox_args() -> Dict[str, Any]:
     if ep:
         args["executable_path"] = ep
         print(f"✅ 使用 Firefox 浏览器: {ep}")
-    else:
-        print("ℹ️ 仓库/系统均未找到可用 Firefox，将使用 Playwright 默认 Firefox")
-    return args
+    from myUtils.launch_sandbox import with_firefox_sandbox
+    return with_firefox_sandbox(args)
 
 
 # ============================================
@@ -107,109 +98,19 @@ def build_firefox_args() -> Dict[str, Any]:
 # 且 patchright 无法驱动系统 Firefox），因此硬编码 `playwright.firefox` 的平台
 # 一旦系统 Firefox 卸载/缺失就会直接失败。
 #
-# 这里提供统一的自适应启动器：按「本机确实可用的引擎」自动选择，并支持平台级
-# 偏好（PRISM_PLATFORM_BROWSER_<PLATFORM>=chromium|firefox），缺引擎则兜底/报错，
-# 而不是各自死定浏览器。
+# 这里提供统一启动器：引擎和可执行文件只来自 project_browsers
+# （平台偏好 / active 组件）。缺组件就报错，不回退到系统浏览器、
+# channel=chromium 或 Playwright 自带的 Chrome for Testing。
 #
 # 注意：本函数不注入任何 init script（patchright + 本机 Chrome 152 下，任何
 # context.add_init_script(...) 都会导致后续 page.goto 报 net::ERR_CONNECTION_REFUSED）。
 
-def _platform_browser_pref(platform: Optional[str]) -> Optional[str]:
-    if not platform:
-        return None
-    name = str(platform).strip().lower()
-    value = os.getenv(f"PRISM_PLATFORM_BROWSER_{name.upper()}")
-    if value is None and name == "tencent":
-        value = os.getenv("PRISM_PLATFORM_BROWSER_TENCENT")
-    if value is None:
-        import json
-        from tools.browser_provider_registry import runtime_data_root
-        try:
-            saved = json.loads((runtime_data_root() / "platform-browser-preferences.json").read_text(encoding="utf-8"))
-            value = saved.get("channels" if name == "tencent" else name)
-        except (OSError, ValueError, TypeError):
-            pass
-    v = (value or "").strip().lower()
-    if v in {"chromium", "firefox"}:
-        return v
-    try:
-        import json
-        from tools.browser_provider_registry import browsers_root
-        active = json.loads((browsers_root() / "active.json").read_text(encoding="utf-8"))
-        if active.get("kind") in {"chromium", "firefox"}:
-            return active["kind"]
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def _chromium_available(opts: Dict[str, Any]) -> bool:
-    ep = opts.get("executable_path")
-    if ep and Path(str(ep)).is_file():
-        return True
-    # 兜底：任意可用的 Chromium 系浏览器（系统 Chrome / Edge / Brave …）
-    try:
-        from utils.chrome_detector import get_chrome_executable
-        p = Path(get_chrome_executable())
-        if p.is_file():
-            return True
-    except Exception:
-        pass
-    return False
-
-
 def _firefox_executable_path() -> Optional[str]:
-    """静默探测可用的 patchright Firefox 可执行文件路径（不打印任何警告）。
+    """项目内 patchright Firefox 组件（禁止系统 Firefox）。"""
+    from tools import project_browsers
 
-    优先级与 build_firefox_args() 的探测保持一致，保证「可用」判断与真正 launch 一致：
-      仓库内 Firefox(source=repo) -> LOCAL_FIREFOX_PATH/默认仓库路径 -> 任意 detected firefox。
-    返回 None 表示本机没有可用的 Firefox。
-    """
-    # 0) 用户在 Tools 中明确应用的本机/组件 Firefox
-    try:
-        from tools.browser_provider_registry import active_provider_executable
-        active = active_provider_executable("firefox")
-        if active:
-            return str(active)
-    except Exception:
-        pass
-    # 1) 仓库内 patchright 专用 Firefox
-    try:
-        from utils.chrome_detector import list_detected_browsers
-        for b in list_detected_browsers():
-            if b.get("kind") == "firefox" and b.get("source") == "repo":
-                p = Path(str(b["path"]))
-                if p.is_file():
-                    return b["path"]
-    except Exception:
-        pass
-    # 2) LOCAL_FIREFOX_PATH 或默认仓库路径
-    try:
-        from config.conf import APP_ROOT
-        ref = os.getenv("LOCAL_FIREFOX_PATH") or "browsers/firefox/firefox-1495/firefox/firefox.exe"
-        fp = Path(str(ref))
-        if not fp.is_absolute():
-            fp = APP_ROOT / fp
-        if fp.is_file():
-            return str(fp.resolve())
-    except Exception:
-        pass
-    # 3) 任意 detected firefox（系统/其它来源）
-    try:
-        from utils.chrome_detector import list_detected_browsers
-        for b in list_detected_browsers():
-            if b.get("kind") == "firefox":
-                p = Path(str(b["path"]))
-                if p.is_file():
-                    return b["path"]
-    except Exception:
-        pass
-    return None
-
-
-def _firefox_available() -> bool:
-    """直接探测本机是否存在可用的 patchright Firefox（不触发任何打印噪音）。"""
-    return _firefox_executable_path() is not None
+    entry = project_browsers.default_executable("firefox")
+    return entry["executablePath"] if entry else None
 
 
 def _apply_headless(opts: Dict[str, Any], headless: bool) -> Dict[str, Any]:
@@ -219,6 +120,38 @@ def _apply_headless(opts: Dict[str, Any], headless: bool) -> Dict[str, Any]:
 
 
 _NO_PROXY_ARG_FLAGS = ("--no-proxy-server", "--proxy-bypass-list=*")
+_FIREFOX_BINARY_NAMES = ("firefox", "camoufox")
+
+
+def _is_firefox_binary(path: Any) -> bool:
+    return any(name in Path(str(path)).name.lower() for name in _FIREFOX_BINARY_NAMES)
+
+
+def _launch_for_engine(engine: str, extra_launch: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop caller options built for the other engine.
+
+    Callers pass build_browser_args() (a Chromium binary and -- flags) even when the
+    platform resolves to Firefox; Firefox then launches Chrome with Juggler args.
+    """
+    launch = dict(extra_launch)
+    path = launch.get("executable_path")
+    if path and _is_firefox_binary(path) != (engine == "firefox"):
+        launch.pop("executable_path")
+    if engine == "firefox":
+        launch.pop("channel", None)
+        if "args" in launch:
+            launch["args"] = [a for a in launch["args"] or [] if not str(a).startswith("--")]
+    return launch
+
+
+def _executable_engine(path: Any) -> Optional[str]:
+    """Engine a browser binary belongs to, or None when its name doesn't say."""
+    name = Path(str(path)).name.lower()
+    if "firefox" in name:
+        return "firefox"
+    if any(token in name for token in ("chrome", "chromium", "edge", "brave", "vivaldi", "opera", "arc")):
+        return "chromium"
+    return None
 
 
 def _build_launch_opts(
@@ -236,6 +169,7 @@ def _build_launch_opts(
     - extra_args 追加到 args。
     - extra_launch（平台自定义 launch 参数：channel/executable_path/args/ignore_default_args/...）最后透传，
       优先于基座；若平台 pin 了 channel/executable_path，则去掉基座里的 executable_path 避免冲突。
+      与目标引擎不符的可执行文件和 Chromium 参数会被丢弃。
     """
     opts = build_browser_args() if engine == "chromium" else build_firefox_args()
 
@@ -246,15 +180,94 @@ def _build_launch_opts(
         opts["proxy"] = proxy
 
     if extra_args:
+        if engine == "firefox":
+            extra_args = [a for a in extra_args if not str(a).startswith("--")]
         opts["args"] = list(opts.get("args") or []) + list(extra_args)
 
+    extra_launch = _launch_for_engine(engine, extra_launch or {})
     if extra_launch:
+        # Uploaders pass LOCAL_CHROME_PATH without knowing the engine. A binary of
+        # the other engine exits at once, so it must not override the resolved one.
+        pinned = extra_launch.get("executable_path")
+        if pinned and _executable_engine(pinned) not in (None, engine):
+            extra_launch = {k: v for k, v in extra_launch.items() if k != "executable_path"}
         if ("channel" in extra_launch) or ("executable_path" in extra_launch):
             opts.pop("executable_path", None)
         opts.update(extra_launch)
 
     opts["headless"] = headless
     return opts
+
+
+def _resolved_component(platform: Optional[str], browser: str) -> Dict[str, Any]:
+    """唯一解析：project_browsers。显式引擎也必须落到项目内组件，解析不到就报错。"""
+    from tools import project_browsers
+
+    normalized = str(browser or "auto").strip().lower()
+    if normalized not in {"auto", "chromium", "firefox"}:
+        normalized = "auto"
+    if normalized == "auto":
+        return project_browsers.resolve_for_platform(platform)
+    if platform and project_browsers.is_strict_platform_preference(platform):
+        # 显式引擎与平台固定组件不一致时，resolve 抛错，不悄悄换引擎。
+        return project_browsers.resolve_for_platform(platform, normalized)
+    entry = project_browsers.default_executable(normalized)
+    if entry is None:
+        raise project_browsers.PlatformBrowserUnavailable(
+            f"已指定用 {normalized}，但没有已安装的项目内 {normalized} 组件；"
+            "请先在 设置 → 浏览器管理 下载该组件（不会改用系统浏览器或其他引擎）。"
+        )
+    return entry
+
+
+def _launch_opts_for_component(
+    entry: Dict[str, Any],
+    *,
+    platform: Optional[str],
+    headless: bool,
+    extra_args: Optional[List[str]],
+    proxy: Optional[Dict[str, Any]],
+    extra_launch: Dict[str, Any],
+) -> tuple[str, Dict[str, Any]]:
+    """用解析到的项目组件覆盖调用方的 executable_path / channel。"""
+    from myUtils.launch_sandbox import prepare_chromium_launch, with_firefox_sandbox
+
+    engine = str(entry.get("kind") or "chromium")
+    if engine not in {"chromium", "firefox"}:
+        engine = "chromium"
+    exe = str(entry["executablePath"])
+    caller = dict(extra_launch or {})
+    caller_exe = caller.get("executable_path")
+    caller_channel = caller.get("channel")
+    if (caller_exe and str(caller_exe) != exe) or caller_channel:
+        label = platform or "browser"
+        print(
+            f"ℹ️ [browser] {label} 使用项目组件 {entry.get('id')}，"
+            "忽略调用方传入的 executable_path/channel"
+        )
+    opts = _build_launch_opts(engine, headless, extra_args, proxy, caller)
+    opts.pop("channel", None)
+    opts["executable_path"] = exe
+    if engine == "firefox":
+        opts = with_firefox_sandbox(opts)
+    else:
+        # 沙箱开关 +（root 下的）降权启动统一收口，持久化档案同样要降权。
+        opts, effective_exe = prepare_chromium_launch(
+            opts,
+            executable_path=exe,
+            profile_dir=opts.get("user_data_dir"),
+        )
+        opts["executable_path"] = effective_exe
+    return engine, opts
+
+
+def is_platform_browser_pinned(platform: Optional[str], browser: str = "auto") -> bool:
+    """该次启动是否受平台显式选择约束（约束时不允许回退到其他组件 / 引擎）。"""
+    if not platform or str(browser or "auto").strip().lower() != "auto":
+        return False
+    from tools import project_browsers
+
+    return project_browsers.is_strict_platform_preference(platform)
 
 
 def resolve_browser_launch_opts(
@@ -266,55 +279,22 @@ def resolve_browser_launch_opts(
     proxy: Optional[Dict[str, Any]] = None,
     **extra_launch: Any,
 ) -> tuple[str, Dict[str, Any]]:
-    """
-    自动解析可用的浏览器引擎与 launch() 参数 —— 「各自匹配兼容」的统一入口。
+    """解析项目内组件并组装 launch() 参数。
 
     返回 (engine, launch_opts)，engine ∈ {'chromium','firefox'}。
-
-    规则：
-    - browser='auto'（默认）：先看平台偏好（PRISM_PLATFORM_BROWSER_<PLATFORM>），
-      再以「本机确实可用」为准；都可用时优先 chromium，缺 chromium 再兜底 firefox。
-    - browser='chromium'/'firefox'：校验该引擎本机可用，缺失则抛清晰错误（而非硬编码坏掉）。
-    - proxy / extra_args / **extra_launch 作为「可插拔配置」透传，保证各平台保持现状。
-    - 本函数不注入任何 init script。
+    browser='auto' 走 project_browsers.resolve_for_platform（平台固定组件、
+    active 组件、平台默认引擎，缺了就报错）。
+    browser='chromium'/'firefox' 只用该引擎的项目内组件，缺失则报错。
+    不回退到系统浏览器、channel 或 Playwright 自带浏览器。不注入 init script。
     """
-    normalized = str(browser or "auto").strip().lower()
-    if normalized not in {"auto", "chromium", "firefox"}:
-        normalized = "auto"
-
-    chr_opts = _build_launch_opts("chromium", headless, extra_args, proxy, extra_launch)
-    chr_ok = _chromium_available(chr_opts)
-
-    # Firefox 缺席是常态：先用静默探测判断可用性，仅在真正选中 firefox 时才构建其 opts，
-    # 避免每次都因 build_firefox_args() 打印"路径无效"噪音。
-    ff_ok = _firefox_available()
-
-    def _ff_opts() -> Dict[str, Any]:
-        return _build_launch_opts("firefox", headless, extra_args, proxy, extra_launch)
-
-    if normalized == "auto":
-        pref = _platform_browser_pref(platform)
-        if pref == "firefox" and ff_ok:
-            return ("firefox", _ff_opts())
-        if pref == "chromium" and chr_ok:
-            return ("chromium", chr_opts)
-        if chr_ok:
-            return ("chromium", chr_opts)
-        if ff_ok:
-            return ("firefox", _ff_opts())
-        raise RuntimeError(
-            "未检测到可用浏览器：既无可用 Chrome/Chromium，也无可用 patchright Firefox。\n"
-            "请确认本机安装了 Chrome 且 LOCAL_CHROME_PATH 指向它（或安装 patchright Firefox）。"
-        )
-    if normalized == "chromium":
-        if chr_ok:
-            return ("chromium", chr_opts)
-        raise RuntimeError("已指定用 chromium，但本机未找到可用 Chrome/Chromium。")
-    # firefox
-    if ff_ok:
-        return ("firefox", _ff_opts())
-    raise RuntimeError(
-        "已指定用 firefox，但本机未找到可用 patchright Firefox（Firefox 未安装 / 已卸载）。"
+    entry = _resolved_component(platform, browser)
+    return _launch_opts_for_component(
+        entry,
+        platform=platform,
+        headless=headless,
+        extra_args=extra_args,
+        proxy=proxy,
+        extra_launch=extra_launch,
     )
 
 
@@ -335,7 +315,7 @@ def diagnose_launch_failure(exc: Exception) -> str:
         or "install" in low
         or "missing browser" in low
     ):
-        return "该浏览器引擎未安装（可考虑 install，或改用可用引擎）"
+        return "该浏览器组件未安装（请安装该组件；不会自动改用其他浏览器）"
     if (
         "process failed to launch" in low
         or "target closed" in low
@@ -350,24 +330,6 @@ def diagnose_launch_failure(exc: Exception) -> str:
     return f"未知的启动失败：{msg[:200]}"
 
 
-def _chromium_fallback_opts(
-    headless: bool,
-    extra_args: Optional[List[str]],
-    proxy: Optional[Dict[str, Any]],
-    channel: bool = False,
-) -> Dict[str, Any]:
-    opts: Dict[str, Any] = {"headless": headless}
-    if channel:
-        opts["channel"] = "chromium"
-    args = list(extra_args or [])
-    if proxy:
-        opts["proxy"] = proxy
-        args.append("--no-sandbox")
-    if args:
-        opts["args"] = args
-    return opts
-
-
 async def launch_optional_browser(
     playwright,
     *,
@@ -378,11 +340,20 @@ async def launch_optional_browser(
     proxy: Optional[Dict[str, Any]] = None,
     **extra_launch: Any,
 ) -> Any:
-    """按 resolve_browser_launch_opts 启动浏览器；失败时自动诊断并按内置方案回退。
+    """按 resolve_browser_launch_opts 启动浏览器。失败即报错，不换组件、不换引擎。
 
-    回退链（保持现状优先，仅失败才兜底）：
-      首选引擎+平台配置 → (chromium) 去掉 executable_path 用默认 Chromium → channel=chromium → 另一引擎。
+    发布中的账号走 persona 后端时，改用它固定的 profile，不回退到本机浏览器：
+    换一个浏览器发布正是平台判定新设备的原因，宁可失败也不静默换身份。
     """
+    from myUtils.persona_publish_browser import open_persona_browser, persona_account_for_publish
+
+    persona_account = persona_account_for_publish()
+    if persona_account:
+        from platforms.publish_verification import attach_browser
+        return attach_browser(
+            await open_persona_browser(persona_account, platform=platform, headless=headless, proxy=proxy)
+        )
+
     engine, opts = resolve_browser_launch_opts(
         platform=platform,
         browser=browser,
@@ -391,33 +362,16 @@ async def launch_optional_browser(
         proxy=proxy,
         **extra_launch,
     )
-
-    attempts: list[tuple[str, Dict[str, Any], str]] = [
-        (engine, opts, "首选引擎+平台配置"),
-    ]
-    if engine == "chromium":
-        attempts.append(
-            ("chromium", _chromium_fallback_opts(headless, extra_args, proxy), "去掉执行路径/用默认Chromium")
-        )
-        attempts.append(
-            ("chromium", _chromium_fallback_opts(headless, extra_args, proxy, channel=True), "用 channel=chromium")
-        )
-    else:
-        attempts.append(
-            ("chromium", _chromium_fallback_opts(headless, extra_args, proxy), "回退到Chromium")
-        )
-
-    failures: list[str] = []
-    for eng, launch_opts, label in attempts:
-        try:
-            from platforms.publish_verification import attach_browser
-            return attach_browser(await getattr(playwright, eng).launch(**launch_opts))
-        except Exception as e:  # pragma: no cover - runtime fallback
-            diagnose = diagnose_launch_failure(e)
-            failures.append(f"[{label}] {diagnose} -> {e}")
-            print(f"⚠️ [browser] {eng} 启动失败（{label}）: {diagnose}")
-
-    raise RuntimeError("所有浏览器启动方案均失败：\n" + "\n".join(failures))
+    try:
+        from platforms.publish_verification import attach_browser
+        return attach_browser(await getattr(playwright, engine).launch(**opts))
+    except Exception as e:
+        diagnose = diagnose_launch_failure(e)
+        component = opts.get("executable_path") or engine
+        print(f"⚠️ [browser] {engine} 启动失败: {diagnose}")
+        raise RuntimeError(
+            f"项目内浏览器启动失败（{component}，未改用其他浏览器或系统浏览器）：{diagnose} -> {e}"
+        ) from e
 
 
 async def launch_persistent_browser_context(

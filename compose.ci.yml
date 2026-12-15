@@ -1,0 +1,35 @@
+# CI-specific overrides to reduce resource usage during GitHub Actions verification
+# This file is used only by .github/workflows/cloud-docker.yml
+
+services:
+  # Reduce shared memory for CI - browsers will still work but with less cache
+  backend:
+    shm_size: "512m"
+  
+  worker:
+    shm_size: "512m"
+  
+  celery:
+    shm_size: "512m"
+  
+  # Skip non-essential services for verification
+  hermes-dashboard:
+    profiles: [skip-in-ci]
+  
+  hermes-webui:
+    profiles: [skip-in-ci]
+  
+  # Desktop needs to be explicit for CI
+  desktop:
+    profiles: [desktop]
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+        reservations:
+          memory: 384M
+    healthcheck:
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 90s

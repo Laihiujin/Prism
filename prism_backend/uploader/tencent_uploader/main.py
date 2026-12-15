@@ -5,9 +5,11 @@ LEGACY IMPLEMENTATION:
 平台层可能仍会复用本实现，建议不要在业务层直接 import/调用。
 """
 from datetime import datetime
+from urllib.parse import urlparse
 
 from utils.automation_provider import Playwright, async_playwright
 import os
+import json
 import asyncio
 from pathlib import Path
 
@@ -37,6 +39,65 @@ def format_str_for_short_title(origin_title: str) -> str:
         formatted_string += ' ' * (6 - len(formatted_string))
 
     return formatted_string
+
+
+def derive_short_title(title: str) -> str:
+    """从标题推导视频号短标题（6-16 字）；不够 6 个有效字符时返回空串，不再用空格凑数。"""
+    short = format_str_for_short_title(title or "").strip()
+    return short if 6 <= len(short) <= 16 else ""
+
+
+def _previews_dir() -> Path:
+    """调试/核对截图目录：与项目其他模块一致，PRISM_RUNTIME_DATA_DIR 优先，否则仓库 runtime-data。"""
+    root = Path(__file__).resolve().parents[3]
+    folder = Path(os.getenv("PRISM_RUNTIME_DATA_DIR") or root / "runtime-data") / "previews"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+# 视频号封面槽位比例与核验阈值
+COVER_SLOT_RATIOS = {"cover_3x4": 3 / 4, "cover_4x3": 4 / 3}
+COVER_MIN_SHORT_SIDE = 600
+COVER_MAE_PASS = 8.0      # 卡片截图 vs 源图（缩到卡片尺寸）平均像素差上限
+COVER_MAE_CHANGED = 20.0  # 卡片截图 vs 上传前截帧，至少要差这么多才算“换过”
+
+
+def check_cover_source(path: str, attr: str) -> None:
+    """封面源图预检：文件存在、比例与槽位一致（±1%）、短边 >= 600px。不合格直接报错。"""
+    if not Path(path).is_file():
+        raise ValueError(f"视频号封面文件不存在: {path}")
+    try:
+        from PIL import Image
+    except ImportError:
+        tencent_logger.warning("[cover] 未安装 PIL，跳过封面尺寸预检")
+        return
+    with Image.open(path) as img:
+        w, h = img.size
+    want = COVER_SLOT_RATIOS[attr]
+    if abs((w / h) / want - 1) > 0.01:
+        raise ValueError(f"视频号封面比例不符: {Path(path).name} 为 {w}x{h}，{attr} 需要 {'3:4' if attr == 'cover_3x4' else '4:3'}（±1%）")
+    if min(w, h) < COVER_MIN_SHORT_SIDE:
+        raise ValueError(f"视频号封面分辨率过低: {Path(path).name} 为 {w}x{h}，短边需 >= {COVER_MIN_SHORT_SIDE}px")
+
+
+def cover_mae(card_png: str, other: str, fit: bool = True):
+    """卡片截图与另一张图的平均像素差（0-255）。只比上 72%、去掉 3px 圆角边，避开“编辑”字样。"""
+    from PIL import Image, ImageChops, ImageOps, ImageStat
+    with Image.open(card_png) as c, Image.open(other) as o:
+        card = c.convert("RGB")
+        ref = ImageOps.fit(o.convert("RGB"), card.size, Image.LANCZOS) if fit else o.convert("RGB").resize(card.size)
+    w, h = card.size
+    box = (3, 3, w - 3, max(4, int(h * 0.72)))
+    diff = ImageChops.difference(card.crop(box), ref.crop(box))
+    return round(sum(ImageStat.Stat(diff).mean) / 3, 2)
+
+
+CHANNELS_DRAFT_URL = "https://channels.weixin.qq.com/platform/post/draftListManager"
+
+
+def is_publish_request(method: str, url: str) -> bool:
+    """True for a request that would publish a Channels post."""
+    return method.upper() != "GET" and "post_create" in urlparse(url).path
 
 
 async def cookie_auth(account_file):
@@ -132,11 +193,46 @@ async def weixin_setup(account_file, handle=False):
     return True
 
 
+def dedupe_tags_against_text(tags, *texts):
+    """去掉已经以 #标签 形式出现在标题/描述里的标签，并对标签自身去重（保持顺序）。
+
+    视频号只有一个描述框：描述里已写了 #xxx，再按 tags 追加就会重复。
+    """
+    import re as _re
+    haystack = "\n".join(str(t or "") for t in texts)
+    seen, out = set(), []
+    for tag in tags or []:
+        t = str(tag or "").strip().lstrip("#").strip()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        if _re.search("#" + _re.escape(t) + r"(?=$|[\s#,，、。!！?？])", haystack):
+            continue
+        out.append(t)
+    return out
+
+
 class TencentVideo(object):
-    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, category=None, thumbnail_path=None, proxy=None, article_url="", mini_program=""):
+    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, category=None, thumbnail_path=None, proxy=None, article_url="", mini_program="", save_draft=False, description="", cover_3x4="", cover_4x3="", marketing_mark=False, video_mark="", declare_original=False, preview_only=False, headless=None, debug=False, short_title=""):
+        # save_draft: 只点「保存草稿」，并拦截发表接口；绝不点「发表」。
+        self.save_draft = save_draft
+        self.preview_only = preview_only
+        self.headless = HEADLESS_FLAG if headless is None else bool(headless)
+        self.debug = bool(debug)
+        self.description = description or ""
+        self.cover_3x4 = cover_3x4 or ""
+        self.cover_4x3 = cover_4x3 or ""
+        self.video_mark = video_mark or ("内容包含营销广告" if marketing_mark else "")
+        self.declare_original = declare_original
+        self.draft_result = None
+        self.publish_result = None  # click_publish 的结果；None 表示没有走到发表
+        self.short_title = (short_title or "").strip()
+        self.cover_check = {}  # 每个封面槽位的核验结果，写进 draft_result
+        self.extras_result = {}
         self.title = title  # 视频标题
         self.file_path = file_path
-        self.tags = tags
+        # 描述里已有的 #标签 不再追加，避免重复
+        self.tags = dedupe_tags_against_text(tags, title, self.description)
         self.publish_date = publish_date
         self.account_file = account_file
         self.category = category
@@ -443,6 +539,9 @@ class TencentVideo(object):
         await file_input.set_input_files(self.file_path)
 
     async def upload(self, playwright: Playwright) -> None:
+        for _sel, attr, _label in self.COVER_TARGETS:
+            if getattr(self, attr, ""):
+                check_cover_source(getattr(self, attr), attr)
         try:
             tencent_logger.info(f"[视频号] Uploader实现: tencent_uploader/main.py (file={__file__})")
         except Exception:
@@ -516,12 +615,19 @@ class TencentVideo(object):
 
         # 自适应浏览器：默认按本机可用引擎（此机为本地 Chrome）。若需强制某引擎，
         # 可用环境变量 PRISM_PLATFORM_BROWSER_CHANNELS=chromium|firefox。
-        tencent_logger.info(f"[+] ✅ 使用自适应浏览器（本机 Chrome）")
+        tencent_logger.info(f"[+] 使用已配置的平台浏览器，headless={self.headless}")
 
-        browser = await launch_optional_browser(playwright, platform="channels", headless=False)
+        browser = await launch_optional_browser(playwright, platform="channels", headless=self.headless)
         # 创建一个浏览器上下文，使用指定的 cookie 文件
         context = await browser.new_context(**build_context_options(storage_state=f"{self.account_file}"))
         context = await set_init_script(context)
+        if self.save_draft or self.preview_only:
+            async def block_publish(route):
+                if is_publish_request(route.request.method, route.request.url):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await context.route("**/*", block_publish)
 
         # 创建一个新的页面
         page = await context.new_page()
@@ -722,18 +828,113 @@ class TencentVideo(object):
             await self.add_mini_program_link(page)
         # 合集功能
         await self.add_collection(page)
-        # 原创选择
-        await self.add_original(page)
+        # 只有用户在配置中显式选择原创，才勾选并确认平台声明。
+        if self.declare_original:
+            await self.add_original(page)
+        if self.video_mark:
+            await self.add_video_mark(page)
         # 检测上传状态
         await self.detect_upload_status(page)
+        # 自定义封面：必须在上传完成、平台预览帧生成之后才进 DOM。
+        # 发布 / 存草稿 / 手机预览三条链路共用同一步，避免各自实现。
+        try:
+            await self._apply_covers(page)
+        except Exception:
+            await context.close()
+            await browser.close()
+            raise
+        if self.save_draft:
+            try:
+                await self._apply_extras(page)
+                self.draft_result = await self._save_draft(page, context)
+                self.draft_result["cover_check"] = self.cover_check
+                self.draft_result["extras"] = self.extras_result
+            finally:
+                await context.close()
+                await browser.close()
+            return
+        if self.preview_only:
+            if os.getenv("PRISM_CHANNELS_INSPECT") == "1":
+                # 只核对内容：不点“手机预览”，滚动截完整发表页 + 导出页面文本
+                try:
+                    await self._inspect_and_capture(page)
+                    self.draft_result = {"success": True, "platform": "channels", "inspect_only": True,
+                                         "published": False, "shots": getattr(self, "inspect_shots", [])}
+                finally:
+                    await context.close()
+                    await browser.close()
+                return
+            try:
+                # 短标题 / 清位置也要在预览里生效，否则手机预览看不到
+                await self._apply_extras(page)
+                for _esc in range(2):
+                    try:
+                        await page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    await page.wait_for_timeout(600)
+                try:
+                    await page.screenshot(path=str(_previews_dir() / "covers_before_preview.png"), full_page=True)
+                except Exception:
+                    pass
+                # 封面卡片单独截图，核对自定义封面是否真的写进去了
+                try:
+                    card_dir = _previews_dir()
+                    for sel, tag in ((".vertical-cover-wrap", "card_3x4"), (".horizon-cover-wrap", "card_4x3")):
+                        loc = page.locator(sel).first
+                        if await loc.count():
+                            await loc.screenshot(path=str(card_dir / f"channels_{tag}.png"))
+                            tencent_logger.info(f"[cover] 已截封面卡片 {tag}")
+                except Exception as _card_err:
+                    tencent_logger.warning(f"[cover] 封面卡片截图失败: {_card_err}")
+                # 等视频处理完（“发表”可点、封面入口已生成），否则手机预览点了没反应。
+                await self._wait_ready_for_preview(page)
+                btn = page.get_by_role("button", name="手机预览", exact=True)
+                try:
+                    await btn.scroll_into_view_if_needed(timeout=5000)
+                except Exception:
+                    pass
+                await btn.dispatch_event("click")
+                shot = None
+                try:
+                    import time as _time
+                    out_dir = _previews_dir()
+                    # 弹窗不是瞬时出现，轮询等待，别只等 2.5s。
+                    dialog = page.locator(".weui-desktop-dialog__wrp:visible").last
+                    for _ in range(30):
+                        if await dialog.count():
+                            break
+                        await page.wait_for_timeout(1000)
+                    shot = str(out_dir / f"channels_preview_{int(_time.time())}.png")
+                    if await dialog.count():
+                        await page.wait_for_timeout(1500)
+                        await dialog.screenshot(path=shot)
+                        tencent_logger.success("[preview] 已截取手机预览弹窗")
+                    else:
+                        await page.screenshot(path=shot)
+                        tencent_logger.warning("[preview] 未等到预览弹窗，截整页")
+                    try:
+                        txt = await page.locator(".weui-desktop-dialog__wrp:visible").last.inner_text()
+                        tencent_logger.info(f"[preview] 弹窗文本: {txt[:200]}")
+                    except Exception:
+                        pass
+                except Exception as _shot_err:
+                    tencent_logger.warning(f"预览截图失败: {_shot_err}")
+                    shot = None
+                self.draft_result = {"success": True, "platform": "channels", "preview_requested": True, "published": False, "preview_screenshot": shot,
+                                    "cover_check": self.cover_check, "extras": self.extras_result}
+            finally:
+                await context.close()
+                await browser.close()
+            return
         if self.publish_date != 0:
             try:
                 await try_close_guide(page, "channels")
             except Exception:
                 pass
             await self.set_schedule_time_tencent(page, self.publish_date)
-        # 添加短标题
-        await self.add_short_title(page)
+        # 短标题 / 清位置：与存草稿、手机预览同一步，保证发出去的和预览看到的一致
+        await self._apply_extras(page)
 
         await self.click_publish(page)
 
@@ -744,55 +945,764 @@ class TencentVideo(object):
         await context.close()
         await browser.close()
 
+    # 视频号两处自定义封面：3:4 个人主页卡片、4:3 分享卡片
+    COVER_TARGETS = (
+        (".vertical-cover-wrap .edit-btn", "cover_3x4", "3:4 个人主页卡片"),
+        (".horizon-cover-wrap .edit-btn", "cover_4x3", "4:3 分享卡片"),
+    )
+
+    async def _apply_extras(self, page) -> None:
+        """短标题 / 位置 / 视频标注。幂等：已是目标值就跳过。
+
+        草稿、手机预览、发表三条链路共用；视频号没有标题字段，短标题是唯一标题位。
+        """
+        # 短标题：显式传入优先，否则从标题推导；推导不出 6-16 字就留空并告警
+        short = self.short_title or derive_short_title(self.title)
+        self.extras_result["short_title"] = short
+        if not short:
+            tencent_logger.warning("[extras] 未提供短标题且无法从标题推导出 6-16 字，短标题留空")
+        try:
+            st = page.get_by_placeholder("填写短标题有机会获得更多流量")
+            if short and await st.count():
+                cur = await st.first.input_value()
+                if cur.strip() != short:
+                    await st.first.fill(short, timeout=6000)
+                    tencent_logger.info(f"[extras] 短标题已填: {short}")
+                self.extras_result["short_title_on_page"] = (await st.first.input_value()).strip()
+        except Exception as e:
+            tencent_logger.warning(f"[extras] 短标题失败: {e}")
+        # 位置：点「位置」行，下拉第一项就是「不显示位置」
+        try:
+            import re as _re
+            city_pat = _re.compile(r"^[\u4e00-\u9fa5]{2,8}市$")
+            if await page.get_by_text(city_pat).count():
+                opened = False
+                try:
+                    row = page.get_by_text("位置", exact=True).locator("xpath=following-sibling::div").first
+                    if await row.count():
+                        await row.click(timeout=6000)
+                        opened = True
+                except Exception:
+                    pass
+                if not opened:
+                    await page.get_by_text(city_pat).first.click(timeout=5000)
+                await page.wait_for_timeout(1400)
+                for label in ("不显示位置", "清空位置"):
+                    opt = page.get_by_text(label, exact=True)
+                    if await opt.count():
+                        await opt.first.click(timeout=5000)
+                        tencent_logger.info(f"[extras] 位置已清: {label}")
+                        self.extras_result["location"] = "cleared"
+                        await page.wait_for_timeout(900)
+                        break
+                else:
+                    self.extras_result["location"] = "not_cleared"
+                    await page.keyboard.press("Escape")
+            else:
+                self.extras_result["location"] = "already_empty"
+                tencent_logger.info("[extras] 位置已是空/不显示，跳过")
+        except Exception as e:
+            self.extras_result["location"] = f"failed: {e}"
+            tencent_logger.warning(f"[extras] 位置处理失败: {e}")
+        # 视频标注（单选，已选则跳过）
+        want = getattr(self, "video_mark", "") or ""
+        if not want:
+            return
+        try:
+            panel = page.locator(".post-with-mark-tag").first
+            if not await panel.count():
+                return
+            cur_txt = (await panel.inner_text()).strip()
+            if want in cur_txt:
+                tencent_logger.info(f"[extras] 视频标注已是 {want}，跳过")
+                return
+            await panel.get_by_text("选择视频标注", exact=True).click(force=True, timeout=8000)
+            await page.wait_for_timeout(1500)
+            await panel.get_by_text(want, exact=True).first.dispatch_event("click")
+            await page.wait_for_timeout(1200)
+            after = (await panel.inner_text()).strip().replace("\n", "|")
+            tencent_logger.info(f"[extras] 视频标注 → {after}")
+        except Exception as e:
+            tencent_logger.warning(f"[extras] 视频标注失败: {e}")
+
+    async def _inspect_and_capture(self, page) -> None:
+        """只做核对：不点手机预览，滚动截完整发表页，导出页面文本与滚动信息。
+
+        视频号后台把发表页放在 wujie iframe 里：主 frame 只有“视频号 · 助手”，
+        正文、封面、声明全在 iframe 内。截图和滚动都必须针对那个 iframe 做。
+        """
+        out_dir = _previews_dir()
+        for _ in range(2):
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            await page.wait_for_timeout(500)
+        await self._wait_ready_for_preview(page)
+
+        # 0) 补短标题（视频号没有标题字段，短标题是唯一可控标题位）
+        try:
+            st = page.get_by_placeholder("填写短标题有机会获得更多流量")
+            short = self.short_title or derive_short_title(self.title)
+            if short and await st.count():
+                await st.first.fill(short, timeout=6000)
+                tencent_logger.info(f"[inspect] 短标题已填: {short}")
+        except Exception as e:
+            tencent_logger.warning(f"[inspect] 短标题填写失败: {e}")
+
+        # 0b) 位置：默认会带一个城市。点开「位置」行，下拉第一项就是清空（用户实测）
+        try:
+            import re as _re
+            cleared = False
+            opened = False
+            try:
+                row = page.get_by_text("位置", exact=True).locator("xpath=following-sibling::div").first
+                if await row.count():
+                    await row.click(timeout=6000)
+                    opened = True
+            except Exception:
+                pass
+            if not opened:
+                city = page.get_by_text(_re.compile(r"^[\u4e00-\u9fa5]{2,8}市$"))
+                if await city.count():
+                    await city.first.click(timeout=5000)
+                    opened = True
+            await page.wait_for_timeout(1400)
+            dropped = await page.evaluate(
+                """() => {
+                    const all = [];
+                    const walk = (r) => { r.querySelectorAll('*').forEach(e => { all.push(e); if (e.shadowRoot) walk(e.shadowRoot); }); };
+                    walk(document);
+                    const vis = all.filter(e => e.children.length === 0 && (e.innerText || '').trim()
+                        && e.getBoundingClientRect().width > 0);
+                    return [...new Set(vis.map(e => (e.innerText || '').trim()))].slice(0, 40);
+                }"""
+            )
+            tencent_logger.info(f"[inspect] 位置下拉可见文本: {dropped}")
+            for label in ("不显示位置", "清空位置", "不显示"):
+                opt = page.get_by_text(label, exact=True)
+                if await opt.count():
+                    try:
+                        await opt.first.click(timeout=5000)
+                        cleared = True
+                        tencent_logger.info(f"[inspect] 位置已清: {label}")
+                        await page.wait_for_timeout(900)
+                        break
+                    except Exception:
+                        continue
+            if not cleared:
+                # 下拉第一项即清空：依次尝试几种下拉列表结构
+                for sel in (".weui-desktop-dropdown__list:visible > div",
+                            ".option-list-wrap:visible > div",
+                            "[class*='dropdown']:visible [class*='item']"):
+                    try:
+                        items = page.locator(sel)
+                        if not await items.count():
+                            continue
+                        first = items.first
+                        if not await first.is_visible():
+                            continue
+                        txt = (await first.inner_text()).strip().replace("\n", "|")
+                        await first.click(timeout=5000)
+                        cleared = True
+                        tencent_logger.info(f"[inspect] 位置下拉第一项已点: {txt} ({sel})")
+                        await page.wait_for_timeout(900)
+                        break
+                    except Exception as sel_err:
+                        tencent_logger.info(f"[inspect] 位置列表 {sel} 失败: {str(sel_err)[:60]}")
+            if not cleared:
+                tencent_logger.warning("[inspect] 位置未能清空")
+                try:
+                    await page.keyboard.press("Escape")
+                except Exception:
+                    pass
+            else:
+                rest = await page.get_by_text(_re.compile(r"^[\u4e00-\u9fa5]{2,8}市$")).count()
+                tencent_logger.info(f"[inspect] 清理后城市名元素: {rest}")
+        except Exception as e:
+            tencent_logger.warning(f"[inspect] 位置清理失败: {e}")
+
+        # 0c) 视频标注：点开下拉，列出选项并选「内容包含营销广告」/含广告项
+        try:
+            panel = page.locator(".post-with-mark-tag").first
+            if await panel.count():
+                await panel.get_by_text("选择视频标注", exact=True).click(force=True, timeout=8000)
+                await page.wait_for_timeout(1500)
+                texts = [t.strip() for t in (await panel.inner_text()).split("\n") if t.strip()]
+                tencent_logger.info(f"[inspect] 视频标注选项: {texts}")
+                want = getattr(self, "video_mark", "") or ""
+                target = want if want and want in texts else next(
+                    (t for t in texts if "广告" in t), None
+                )
+                if target:
+                    await panel.get_by_text(target, exact=True).first.dispatch_event("click")
+                    await page.wait_for_timeout(1200)
+                    after = [t.strip() for t in (await panel.inner_text()).split("\n") if t.strip()]
+                    tencent_logger.info(f"[inspect] 视频标注已选 {target} → {after}")
+                else:
+                    tencent_logger.warning("[inspect] 未找到广告类标注选项")
+                    await page.keyboard.press("Escape")
+        except Exception as e:
+            tencent_logger.warning(f"[inspect] 视频标注设置失败: {e}")
+
+        target_el = None
+        target_frame = None
+        for i in range(await page.locator("iframe").count()):
+            el = page.locator("iframe").nth(i)
+            try:
+                meta = await el.evaluate(
+                    "e => ({src: e.src, id: e.id, w: e.clientWidth, h: e.clientHeight, vis: e.offsetParent !== null})"
+                )
+            except Exception:
+                continue
+            tencent_logger.info(f"[inspect] iframe#{i}: {meta}")
+            if target_el is None and meta.get("vis") and (meta.get("w") or 0) > 600:
+                target_el = el
+                src = (meta.get("src") or "").split("?")[0]
+                for fr in page.frames:
+                    if fr != page.main_frame and src and src in (fr.url or ""):
+                        target_frame = fr
+                        break
+        if target_el is None:
+            tencent_logger.warning("[inspect] 没找到主内容 iframe")
+            target_el = page.locator("body")
+
+        # 2) 文本核对：内容在 wujie 的 shadow DOM 里，普通 locator 读不到，走 JS 递归
+        txt_dump = await page.evaluate(
+            """() => {
+                const all = [];
+                const walk = (root) => {
+                    root.querySelectorAll('*').forEach(el => {
+                        all.push(el);
+                        if (el.shadowRoot) walk(el.shadowRoot);
+                    });
+                };
+                walk(document);
+                const pick = (sel) => all.filter(e => e.matches && e.matches(sel))
+                    .map(e => (e.innerText || e.textContent || '').trim());
+                const inputs = all.filter(e => e.tagName === 'INPUT' || e.tagName === 'TEXTAREA')
+                    .map(e => ({ph: e.placeholder || '', val: e.value || ''}));
+                return {
+                    editor: pick('.input-editor'),
+                    v34: pick('.vertical-cover-wrap'),
+                    h43: pick('.horizon-cover-wrap'),
+                    mark: pick('.post-with-mark-tag'),
+                    inputs: inputs.slice(0, 12),
+                    buttons: all.filter(e => e.tagName === 'BUTTON' ||
+                            (e.className || '').toString().includes('btn'))
+                        .map(e => (e.innerText || '').trim())
+                        .filter(t => t && t.length < 24).slice(0, 60),
+                };
+            }"""
+        )
+        try:
+            (out_dir / "channels_page_text.txt").write_text(
+                json.dumps(txt_dump, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            tencent_logger.info(f"[inspect] 文本已导出: {json.dumps(txt_dump, ensure_ascii=False)[:1200]}")
+        except Exception as e:
+            tencent_logger.warning(f"[inspect] 文本导出失败: {e}")
+
+        # 3) 分段滚动截图：滚动发生在 shadow DOM 内，用 JS 直接设 scrollTop
+        scroll_js = """(top) => {
+            const list = [];
+            const walk = (root) => {
+                root.querySelectorAll('*').forEach(el => {
+                    if (el.shadowRoot) walk(el.shadowRoot);
+                    if (el.scrollHeight > el.clientHeight + 100 && el.clientHeight > 200) list.push(el);
+                });
+            };
+            walk(document);
+            list.sort((a, b) => b.scrollHeight - a.scrollHeight);
+            const el = list[0];
+            if (el) {
+                el.scrollTop = top;
+                return {sh: el.scrollHeight, ch: el.clientHeight,
+                        cls: (el.className || '').toString().slice(0, 50)};
+            }
+            return {sh: document.documentElement.scrollHeight, ch: window.innerHeight, cls: 'window'};
+        }"""
+        shots = []
+        try:
+            first = await page.evaluate(scroll_js, 0)
+            tencent_logger.info(f"[inspect] 滚动容器: {first}")
+            total = int(first.get("sh") or 0)
+            view = int(first.get("ch") or 720)
+            pages = max(1, min(10, (total + view - 1) // max(view, 1)))
+            for i in range(pages):
+                await page.evaluate(scroll_js, i * view)
+                await page.wait_for_timeout(700)
+                p = str(out_dir / f"channels_full_{i}.png")
+                await page.screenshot(path=p)
+                shots.append(p)
+            tencent_logger.success(f"[inspect] 已保存 {len(shots)} 张分屏截图（共 {total}px / 每屏 {view}px）")
+        except Exception as e:
+            tencent_logger.warning(f"[inspect] 分段截图失败: {e}")
+        self.inspect_shots = shots
+
+    async def _wait_ready_for_preview(self, page) -> None:
+        """手机预览/封面前的就绪等待：等视频处理完、发表按钮可用、封面卡片入口出现。
+
+        上传完成不等于平台处理完成；按钮还是 loading 时点“手机预览”不会弹码。
+        """
+        deadline = 180
+        waited = 0
+        while waited < deadline:
+            try:
+                btn = page.get_by_role("button", name="发表").first
+                cls = (await btn.get_attribute("class")) or "" if await btn.count() else "missing"
+                cover_ok = await page.locator(".vertical-cover-wrap .edit-btn, .horizon-cover-wrap .edit-btn").count()
+                if "missing" not in cls and "weui-desktop-btn_disabled" not in cls and cover_ok:
+                    tencent_logger.info(f"[ready] 发表可点且封面入口已生成（{waited}s）")
+                    return
+            except Exception:
+                pass
+            await page.wait_for_timeout(2000)
+            waited += 2
+            if waited % 20 == 0:
+                tencent_logger.info(f"[ready] 等待视频处理完成… {waited}s")
+        tencent_logger.warning("[ready] 等待超时，仍继续点手机预览")
+
+    async def _apply_covers(self, page) -> None:
+        """上传完成后写入自定义封面（发布/存草稿/预览共用）。
+
+        `_upload_cover` 会点开“编辑…卡片”弹窗上传图片。封面入口只有在上传完成、
+        平台生成预览帧之后才进 DOM，所以这里先整体等一次选择器，再逐个写入。
+        指定了封面就必须写入并通过核验：任一槽位失败直接报错（预览/草稿即失败，
+        发布链路在点「发表」之前中止），不再静默保留视频截帧。
+        """
+        targets = [(sel, getattr(self, attr, ""), label, attr) for sel, attr, label in self.COVER_TARGETS]
+        if not any(path for _sel, path, _label, _attr in targets):
+            return
+        # 视频处理完、封面卡片入口生成后才会有“编辑”，先等就绪，别 20s 就判死。
+        await self._wait_ready_for_preview(page)
+        try:
+            await page.wait_for_selector(",".join(sel for sel, _p, _l, _a in targets), timeout=20000)
+        except Exception as wait_err:
+            raise RuntimeError(f"视频号封面编辑入口未出现，无法写入自定义封面: {wait_err}")
+        for selector, path, label, attr in targets:
+            if not path:
+                continue
+            n_card = await page.locator(selector.split(" .edit-btn")[0]).count()
+            tencent_logger.info(f"[cover] {label} 卡片数={n_card}")
+            if not await page.locator(selector).count():
+                self.cover_check[attr] = {"passed": False, "error": f"页面没有 {label} 入口"}
+                continue
+            last_err = ""
+            for attempt in range(2):
+                try:
+                    self.cover_check[attr] = await self._upload_cover(page, selector, path)
+                    break
+                except Exception as cover_err:
+                    last_err = str(cover_err)
+                    tencent_logger.warning(f"[cover] {label} 第 {attempt + 1} 轮未写入: {cover_err}")
+                    for _ in range(2):
+                        try:
+                            await page.keyboard.press("Escape")
+                        except Exception:
+                            pass
+                        await page.wait_for_timeout(600)
+                    await page.wait_for_timeout(1200)
+            else:
+                self.cover_check[attr] = {"passed": False, "error": last_err}
+        failed = {k: v for k, v in self.cover_check.items() if not v.get("passed")}
+        if failed:
+            raise RuntimeError(f"视频号封面核验未通过，已停止（未发表）: {json.dumps(failed, ensure_ascii=False)}")
+
+    async def _upload_cover(self, page, edit_selector: str, path: str) -> dict:
+        """视频号封面：卡片“编辑”→ 弹窗“上传封面”→ 确认 → 核验卡片。
+
+        只在封面弹窗内部找上传入口；成功 = 点到确认 + 弹窗关闭 + 卡片截图与源图一致。
+        返回该槽位的核验结果（mae、截图路径、passed）。
+        """
+        import time as _t
+        dbg_dir = _previews_dir()
+        stamp = int(_t.time())
+
+        async def snap(tag: str) -> str:
+            f = str(dbg_dir / f"cover_{tag}_{stamp}.png")
+            try:
+                await page.screenshot(path=f)
+            except Exception:
+                pass
+            return f
+
+        card_sel = edit_selector.split(" .edit-btn")[0]
+
+        async def card_shot(tag: str) -> str:
+            """卡片元素截图，返回路径；失败返回空串。"""
+            f = dbg_dir / f"cover_{tag}_{stamp}.png"
+            try:
+                loc = page.locator(card_sel).first
+                if not await loc.count():
+                    return ""
+                await loc.screenshot(path=str(f))
+                return str(f)
+            except Exception:
+                return ""
+
+        before_shot = await card_shot("card_before")
+
+        # 1) 打开封面弹窗：优先点卡片里的编辑按钮，失败则点整张卡片
+        card = page.locator(edit_selector.split(" .edit-btn")[0]).first
+        opened = False
+        for act in ("btn", "hover", "card", "js"):
+            try:
+                if act == "btn":
+                    target = page.locator(edit_selector).first
+                    await target.scroll_into_view_if_needed(timeout=4000)
+                    await target.click(timeout=6000, force=True)
+                elif act == "hover":
+                    await card.hover(timeout=5000)
+                    await page.wait_for_timeout(700)
+                    await page.locator(edit_selector).first.click(timeout=6000)
+                elif act == "card":
+                    await card.click(timeout=6000, force=True)
+                else:
+                    await card.evaluate("el => { const b = el.querySelector('.edit-btn') || el; b.click(); }")
+            except Exception:
+                continue
+            for _ in range(20):
+                # 平台可能先问「使用此素材作为封面？」（上一张上传的素材还在），
+                # 不点“使用素材”就永远等不到裁剪弹窗。这里只为进入弹窗，之后仍必须注入本槽位图片并核验。
+                try:
+                    ask = page.get_by_text("使用此素材作为封面", exact=False)
+                    if await ask.count():
+                        use = page.get_by_text("使用素材", exact=True)
+                        for j in range(await use.count()):
+                            uel = use.nth(j)
+                            if await uel.is_visible():
+                                await uel.click(timeout=4000)
+                                tencent_logger.info("[cover] 已处理「使用此素材作为封面」浮层（仅用于进入弹窗）")
+                                await page.wait_for_timeout(1600)
+                                break
+                except Exception:
+                    pass
+                dlg = page.locator(".weui-desktop-dialog__wrp:visible").last
+                if await dlg.count():
+                    body = ""
+                    try:
+                        body = (await dlg.inner_text())[:400].replace("\n", "|")
+                    except Exception:
+                        pass
+                    tencent_logger.info(f"[cover] 弹窗已出现: {body}")
+                    opened = True
+                    break
+                await page.wait_for_timeout(1000)
+            if opened:
+                break
+        if not opened:
+            f = await snap("fail_noeditor")
+            raise RuntimeError(f"视频号封面弹窗未出现；debug={f}")
+
+        dialog = page.locator(".weui-desktop-dialog__wrp:visible").last
+        # 弹窗内现有图片地址，用来判断新图是否真的进了裁剪框
+        dialog_imgs_js = """() => {
+            const all = [];
+            const walk = (r) => { r.querySelectorAll('*').forEach(e => {
+                all.push(e); if (e.shadowRoot) walk(e.shadowRoot); }); };
+            walk(document);
+            const dlgs = all.filter(e => e.matches && e.matches('.weui-desktop-dialog__wrp')
+                && e.getBoundingClientRect().width > 200);
+            const dlg = dlgs[dlgs.length - 1];
+            if (!dlg) return [];
+            const out = [];
+            dlg.querySelectorAll('img').forEach(i => out.push(
+                {src: (i.currentSrc || i.src || '').slice(0, 120), ok: i.complete && i.naturalWidth > 0}));
+            dlg.querySelectorAll('*').forEach(e => {
+                const bg = (e.ownerDocument.defaultView || window).getComputedStyle(e).backgroundImage || '';
+                if (bg.includes('blob:') || bg.includes('data:image')) out.push({src: bg.slice(0, 120), ok: true});
+            });
+            return out;
+        }"""
+        try:
+            baseline = {i["src"] for i in await page.evaluate(dialog_imgs_js)}
+        except Exception:
+            baseline = set()
+        # 2) 上传封面图。发表页在 wujie 的 shadow DOM 里，直接 set_input_files 只改 value、
+        #    不触发平台的预览逻辑（实测弹窗关了但卡片还是截帧）。优先用该文档自己的
+        #    File/DataTransfer 构造文件再派发 change。只用弹窗内部的输入框。
+        await page.wait_for_timeout(1200)
+        uploaded = False
+        try:
+            import base64 as _b64
+            b64 = _b64.b64encode(Path(path).read_bytes()).decode()
+            mime = "image/png" if str(path).lower().endswith(".png") else "image/jpeg"
+            js_res = await page.evaluate(
+                """([b64, name, mime]) => {
+                    const all = [];
+                    const walk = (r) => { r.querySelectorAll('*').forEach(e => {
+                        all.push(e); if (e.shadowRoot) walk(e.shadowRoot); }); };
+                    walk(document);
+                    const dlgs = all.filter(e => e.matches && e.matches('.weui-desktop-dialog__wrp')
+                        && e.getBoundingClientRect().width > 200);
+                    const dlg = dlgs[dlgs.length - 1];
+                    if (!dlg) return 'no-dialog';
+                    const input = dlg.querySelector('input[type=file]');
+                    if (!input) return 'no-input';
+                    const W = input.ownerDocument.defaultView || window;
+                    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+                    const file = new W.File([bytes], name, {type: mime});
+                    const dt = new W.DataTransfer();
+                    dt.items.add(file);
+                    input.files = dt.files;
+                    input.dispatchEvent(new W.Event('change', {bubbles: true}));
+                    return 'ok:' + file.size;
+                }""",
+                [b64, Path(path).name, mime],
+            )
+            tencent_logger.info(f"[cover] JS 注入图片: {js_res}")
+            uploaded = str(js_res).startswith("ok")
+        except Exception as js_err:
+            tencent_logger.info(f"[cover] JS 注入失败: {str(js_err)[:120]}")
+        if not uploaded:
+            try:
+                trigger = dialog.get_by_text("上传封面", exact=False).first
+                if await trigger.count():
+                    async with page.expect_file_chooser(timeout=6000) as fc:
+                        await trigger.click(timeout=6000, force=True)
+                    chooser = await fc.value
+                    await chooser.set_files(path)
+                    tencent_logger.info("[cover] filechooser 上传完成")
+                    uploaded = True
+            except Exception as fc_err:
+                tencent_logger.info(f"[cover] filechooser 失败: {str(fc_err)[:100]}")
+        if not uploaded:
+            inputs = dialog.locator("input[type=file]")
+            n = await inputs.count()
+            if not n:
+                f = await snap("fail_noinput")
+                raise RuntimeError(f"封面弹窗内无上传入口；debug={f}")
+            await inputs.last.set_input_files(path)
+            tencent_logger.info(f"[cover] 兜底 set_input_files（弹窗内 {n} 个输入）")
+        # 轮询裁剪框里出现新图片（最多 15s），代替固定等待
+        loaded = False
+        for _ in range(30):
+            try:
+                imgs = await page.evaluate(dialog_imgs_js)
+                if any(i["ok"] and i["src"] and i["src"] not in baseline for i in imgs):
+                    loaded = True
+                    break
+            except Exception:
+                pass
+            await page.wait_for_timeout(500)
+        if loaded:
+            tencent_logger.info("[cover] 裁剪框已加载新图片")
+        else:
+            tencent_logger.warning("[cover] 15s 内未检测到裁剪框新图片，继续确认，以确认后的卡片核验为准")
+        await page.wait_for_timeout(800)
+        await snap("after_upload")
+
+        async def dialog_visible() -> bool:
+            try:
+                return bool(await page.locator(".weui-desktop-dialog__wrp:visible").count())
+            except Exception:
+                return False
+
+        async def snap_dialog(tag: str) -> str:
+            f = str(dbg_dir / f"cover_{tag}_{stamp}.png")
+            try:
+                dlg = page.locator(".weui-desktop-dialog__wrp:visible").last
+                if await dlg.count():
+                    await dlg.screenshot(path=f)
+                else:
+                    await page.screenshot(path=f)
+            except Exception:
+                pass
+            return f
+
+        # 2b) 平台会弹「使用此素材作为封面?」→ 使用素材（weui 里是 div/span，不是 role=button）
+        try:
+            use = page.get_by_text("使用素材", exact=True)
+            for i in range(await use.count()):
+                el = use.nth(i)
+                try:
+                    if await el.is_visible():
+                        await el.click(timeout=5000)
+                        tencent_logger.info("[cover] 已点 使用素材")
+                        await page.wait_for_timeout(1800)
+                        break
+                except Exception:
+                    continue
+        except Exception as use_err:
+            tencent_logger.info(f"[cover] 使用素材层跳过: {str(use_err)[:80]}")
+
+        # 3) 确认：按钮在弹窗底部，weui 按钮不是 role=button（弹窗文本里是“取消确认”粘连）
+        clicked = False
+        dlg = page.locator(".weui-desktop-dialog__wrp:visible").last
+        for sel in (":text-is('确认')", ".weui-desktop-btn_primary", "button:has-text('确认')"):
+            try:
+                cand = dlg.locator(sel)
+                for i in range(await cand.count()):
+                    b = cand.nth(i)
+                    try:
+                        if await b.is_visible():
+                            await b.click(timeout=5000)
+                            clicked = True
+                            tencent_logger.info(f"[cover] 已点确认（{sel}）")
+                            break
+                    except Exception:
+                        continue
+            except Exception as click_err:
+                tencent_logger.info(f"[cover] 确认定位失败 {sel}: {str(click_err)[:80]}")
+            if clicked:
+                break
+        if not clicked:
+            f = await snap_dialog("fail_noconfirm")
+            raise RuntimeError(f"封面弹窗未点到「确认」；debug={f}")
+        await page.wait_for_timeout(3000)
+        # 判定必须看弹窗根节点，页面级“上传封面”文本在别处也存在，会误判未关闭
+        closed = False
+        for _ in range(15):
+            if not await dialog_visible():
+                closed = True
+                break
+            await page.wait_for_timeout(1000)
+        if not closed:
+            f = await snap_dialog("fail_stillopen")
+            try:
+                txt = (await page.locator(".weui-desktop-dialog__wrp:visible").last.inner_text())[:300].replace("\n", "|")
+            except Exception:
+                txt = ""
+            raise RuntimeError(f"封面弹窗未关闭；debug={f} 弹窗文本={txt}")
+
+        # 4) 核验：卡片截图要和源图一致，并且相对上传前截帧确实变了（卡片刷新可能慢，轮询 10s）
+        result = {"passed": False, "source": str(path), "card_before": before_shot, "card_after": "",
+                  "mae_source": None, "mae_before": None}
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            result.update(passed=True, verified=False, warning="未安装 PIL，跳过像素核验")
+            tencent_logger.warning("[cover] 未安装 PIL，跳过封面像素核验")
+            return result
+        for _ in range(10):
+            await page.wait_for_timeout(1000)
+            after_shot = await card_shot("card_after")
+            if not after_shot:
+                continue
+            result["card_after"] = after_shot
+            result["mae_source"] = cover_mae(after_shot, path)
+            # 上传前卡片若本来就是这张源图（重复写入），不要求“变化”
+            already = bool(before_shot) and cover_mae(before_shot, path) <= COVER_MAE_PASS
+            result["mae_before"] = cover_mae(after_shot, before_shot, fit=False) if before_shot else None
+            changed = already or (result["mae_before"] is not None and result["mae_before"] > COVER_MAE_CHANGED)
+            if result["mae_source"] <= COVER_MAE_PASS and changed:
+                result["passed"] = True
+                result["verified"] = True
+                tencent_logger.success(
+                    f"[cover] 核验通过 mae_source={result['mae_source']} mae_before={result['mae_before']}")
+                return result
+        raise RuntimeError(
+            f"封面核验未通过: mae_source={result['mae_source']}（需 <= {COVER_MAE_PASS}），"
+            f"mae_before={result['mae_before']}（需 > {COVER_MAE_CHANGED}）；card={result['card_after']}")
+
+    async def _save_draft(self, page, context) -> dict:
+        screenshot = ""
+        if self.debug:
+            screenshot = str(Path(__file__).resolve().parents[2] / "logs" / "channels_draft_before_save.png")
+            await page.screenshot(path=screenshot, full_page=True)
+        await page.get_by_role("button", name="保存草稿", exact=True).dispatch_event("click")
+        await page.wait_for_timeout(4000)
+        await page.goto(CHANNELS_DRAFT_URL, wait_until="domcontentloaded", timeout=60000)
+        await page.wait_for_timeout(6000)
+        found = await page.get_by_text(self.title, exact=False).count()
+        if not found:
+            raise RuntimeError("保存后未在视频号草稿箱找到这条内容")
+        await context.storage_state(path=f"{self.account_file}")
+        return {
+            "success": True,
+            "platform": "channels",
+            "saved_as": "draft",
+            "published": False,
+            "draft_list_url": CHANNELS_DRAFT_URL,
+            "page_screenshot": screenshot,
+        }
+
     async def add_short_title(self, page):
         short_title_element = page.get_by_text("短标题", exact=True).locator("..").locator(
             "xpath=following-sibling::div").locator(
             'span input[type="text"]')
         if await short_title_element.count():
-            short_title = format_str_for_short_title(self.title)
-            await short_title_element.fill(short_title)
+            short_title = self.short_title or derive_short_title(self.title)
+            if short_title:
+                await short_title_element.fill(short_title)
 
-    async def click_publish(self, page):
-        while True:
+    # 「发表」点击上限与确认时长：两道界限都到了就停，绝不无限点击
+    PUBLISH_CLICK_MAX_ATTEMPTS = 3
+    PUBLISH_CONFIRM_TIMEOUT_S = 90.0
+    PUBLISH_POLL_INTERVAL_S = 1.0
+    POST_LIST_MARKER = "platform/post/list"
+
+    async def click_publish(self, page, *, max_attempts=None, confirm_timeout=None, poll_interval=None):
+        """点击「发表」并等待跳转作品列表；结果写入 self.publish_result 并返回。
+
+        - 只有确定上一次点击没有送达（找不到按钮 / Playwright 可操作性等待超时）才会重试，最多 max_attempts 次；
+        - 点击一旦可能送达，就不再点第二次（避免重复发表），只在 confirm_timeout 内等待跳转；
+        - 跳转作品列表 → status=submitted（页面跳转证据，不等于已回读平台作品状态）；
+        - 已点击但超时未确认 → status=unknown、needs_verification=True，调用方不得自动重试发表。
+        """
+        attempts_max = int(max_attempts or self.PUBLISH_CLICK_MAX_ATTEMPTS)
+        timeout = float(confirm_timeout or self.PUBLISH_CONFIRM_TIMEOUT_S)
+        interval = float(poll_interval or self.PUBLISH_POLL_INTERVAL_S)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        attempts = 0
+        clicked = False
+        last_error = ""
+
+        def _on_post_list() -> bool:
             try:
-                # 2025修正：优先使用 primary class 按钮
-                publish_button = page.locator('button.weui-desktop-btn_primary:has-text("发表")')
-                if await publish_button.count() == 0:
-                    # Fallback
-                    publish_button = page.locator('div.form-btns button:has-text("发表")')
-                
-                if await publish_button.count():
-                    await publish_button.dispatch_event('click') # 有时候click()会被拦截，尝试dispatch click
-                    try:
-                        await publish_button.click(timeout=1000)
-                    except:
-                        pass
-                
-                # 检查是否出现成功跳转或列表页
+                return self.POST_LIST_MARKER in str(page.url or "")
+            except Exception:
+                return False
+
+        while True:
+            if _on_post_list():
+                tencent_logger.success("  [-]已跳转作品列表，视频号发表已提交")
+                self.publish_result = {
+                    "success": True, "status": "submitted", "verified_by": "post_list_redirect",
+                    "url": str(page.url), "click_attempts": attempts, "platform_readback": "not_performed",
+                }
+                return self.publish_result
+            if loop.time() >= deadline:
+                break
+            if not clicked:
+                if attempts >= attempts_max:
+                    break
+                attempts += 1
                 try:
-                    await page.wait_for_url("**/platform/post/list", timeout=3000)
-                    tencent_logger.success("  [-]视频发布成功")
-                    break
-                except:
-                    pass
-                
-                # 再次检查URL
-                current_url = page.url
-                if "platform/post/list" in current_url:
-                    tencent_logger.success("  [-]视频发布成功")
-                    break
-                else:
-                    tencent_logger.info("  [-] 视频目前 URL: " + current_url)
-                    await asyncio.sleep(0.5)
-            except Exception as e:
-                current_url = page.url
-                if "https://channels.weixin.qq.com/platform/post/list" in current_url:
-                    tencent_logger.success("  [-]视频发布成功")
-                    break
-                else:
-                    tencent_logger.exception(f"  [-] Exception: {e}")
-                    tencent_logger.info("  [-] 视频正在发布中...")
-                    await asyncio.sleep(0.5)
+                    publish_button = page.locator('button.weui-desktop-btn_primary:has-text("发表")')
+                    if await publish_button.count() == 0:
+                        publish_button = page.locator('div.form-btns button:has-text("发表")')
+                    if await publish_button.count() == 0:
+                        last_error = "未找到「发表」按钮"
+                    else:
+                        # 只点一次：旧实现 dispatch_event + click 会连点两下
+                        await publish_button.first.click(timeout=5000)
+                        clicked = True
+                        tencent_logger.info(f"  [-] 已点击「发表」（第 {attempts} 次尝试），等待跳转作品列表")
+                except Exception as e:  # noqa: BLE001
+                    last_error = f"{type(e).__name__}: {e}"
+                    if type(e).__name__ != "TimeoutError":
+                        # 非可操作性超时的异常无法排除点击已送达：按已点击处理，不再重点
+                        clicked = True
+                    tencent_logger.warning(f"  [-] 点击「发表」异常: {last_error}")
+            await asyncio.sleep(interval)
+
+        if clicked:
+            message = (f"已点击「发表」但 {int(timeout)} 秒内未确认跳转作品列表：可能已经发表，"
+                       "请到视频号助手作品列表核实；不要直接重试，以免重复发表")
+            status = "unknown"
+        else:
+            message = f"「发表」未能点击（{attempts} 次尝试）：{last_error or '超时'}；未提交"
+            status = "not_clicked"
+        tencent_logger.error(f"  [-] {message}")
+        self.publish_result = {
+            "success": False, "status": status, "needs_verification": clicked, "message": message,
+            "url": str(getattr(page, "url", "") or ""), "click_attempts": attempts, "last_error": last_error,
+            "platform_readback": "not_performed",
+        }
+        return self.publish_result
 
     async def detect_upload_status(self, page):
         """检测视频上传状态（优化版：缩短轮询间隔，增加进度反馈）"""
@@ -859,8 +1769,14 @@ class TencentVideo(object):
     async def add_title_tags(self, page):
         # 2025: selector updated to .input-editor
         await page.locator(".input-editor").click()
-        await page.keyboard.type(self.title)
-        await page.keyboard.press("Enter")
+        desc = getattr(self, "description", "") or ""
+        # 描述已以标题开头时不再重复敲标题
+        if self.title and not desc.strip().startswith(str(self.title).strip()):
+            await page.keyboard.type(self.title)
+            await page.keyboard.press("Enter")
+        if desc:
+            await page.keyboard.type(self.description)
+            await page.keyboard.press("Enter")
         for index, tag in enumerate(self.tags, start=1):
             await page.keyboard.type("#" + tag)
             await page.keyboard.press("Space")
@@ -873,47 +1789,46 @@ class TencentVideo(object):
             await page.get_by_text("添加到合集").locator("xpath=following-sibling::div").click()
             await collection_elements.first.click()
 
+    async def add_video_mark(self, page):
+        panel = page.locator(".post-with-mark-tag")
+        await panel.get_by_text("选择视频标注", exact=True).click(force=True, timeout=5000)
+        option = panel.get_by_text(self.video_mark, exact=True).first
+        if not await option.count():
+            raise RuntimeError(f"视频号没有视频标注选项：{self.video_mark}")
+        # The dropdown keeps inactive options in a hidden overlay. Dispatching
+        # to the exact option invokes Vue's handler even when the overlay is hidden.
+        await option.dispatch_event("click")
+        selected = panel.get_by_text(self.video_mark, exact=True)
+        if not any([await item.is_visible() for item in await selected.all()]):
+            raise RuntimeError(f"视频号标注未生效：{self.video_mark}")
+
     async def add_original(self, page):
-        # 2025修正：原创选项可能不存在（由于账号权限或UI改版），增加存在性检查
-        try:
-            # 方式1: Label check
-            if await page.get_by_label("视频为原创").is_visible():
-                await page.get_by_label("视频为原创").check()
+        """用户显式选择后才操作；找不到控件或弹窗时不伪称已声明。"""
+        checkbox = page.locator('div.declare-original-checkbox input.ant-checkbox-input')
+        if await checkbox.count():
+            if await checkbox.is_disabled():
+                raise RuntimeError("当前视频号账号不支持声明原创")
+            if not await checkbox.is_checked():
+                await checkbox.click()
+            dialog = page.locator('div.declare-original-dialog:visible')
+            if await dialog.count():
+                terms = dialog.locator('input.ant-checkbox-input:visible').first
+                if not await terms.is_checked():
+                    await terms.click()
+                await dialog.get_by_role("button", name="声明原创").click()
+            return
 
-            # 方式2: 显式文本查找
-            original_checkbox = page.locator('.weui-desktop-form__check-label:has-text("视频为原创")')
-            if await original_checkbox.count() > 0:
-                # check inside input
-                checkbox_input = original_checkbox.locator('input[type="checkbox"]')
-                if await checkbox_input.count() > 0 and not await checkbox_input.is_checked():
-                     await original_checkbox.click()
-            
-            # 检查 "我已阅读并同意 《视频号原创声明使用条款》" 元素是否存在
-            terms_label = page.locator('label:has-text("我已阅读并同意 《视频号原创声明使用条款》")')
-            if await terms_label.is_visible():
-                # 勾选条款
-                checkbox = terms_label.locator('input[type="checkbox"]')
+        legacy = page.get_by_label("视频为原创")
+        if await legacy.count():
+            await legacy.check()
+            terms = page.locator('label:has-text("我已阅读并同意")')
+            if await terms.count():
+                checkbox = terms.locator('input[type="checkbox"]')
                 if not await checkbox.is_checked():
-                    await terms_label.click()
-                # 点击声明
-                declare_btn = page.get_by_role("button", name="声明原创")
-                if await declare_btn.is_visible():
-                    await declare_btn.click()
-
-            # 兼容旧版本/弹窗逻辑
-            if await page.locator('div.label span:has-text("声明原创")').count() and self.category:
-                if not await page.locator('div.declare-original-checkbox input.ant-checkbox-input').is_disabled():
-                    await page.locator('div.declare-original-checkbox input.ant-checkbox-input').click()
-                    if not await page.locator('div.declare-original-dialog label.ant-checkbox-wrapper.ant-checkbox-wrapper-checked:visible').count():
-                         await page.locator('div.declare-original-dialog input.ant-checkbox-input:visible').click()
-                if await page.locator('div.original-type-form > div.form-label:has-text("原创类型"):visible').count():
-                    await page.locator('div.form-content:visible').click()
-                    await page.locator(f'div.form-content:visible ul.weui-desktop-dropdown__list li.weui-desktop-dropdown__list-ele:has-text("{self.category}")').first.click()
-                    await page.wait_for_timeout(1000)
-                if await page.locator('button:has-text("声明原创"):visible').count():
-                    await page.locator('button:has-text("声明原创"):visible').click()
-        except Exception as e:
-            tencent_logger.warning(f"[-] 声明原创步骤出现异常(可能是非原创账号/UI变动)，跳过: {e}")
+                    await terms.click()
+                await page.get_by_role("button", name="声明原创").click()
+            return
+        raise RuntimeError("视频号页面未找到声明原创选项")
 
     async def main(self):
         async with async_playwright() as playwright:

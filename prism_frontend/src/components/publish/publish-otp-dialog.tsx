@@ -27,13 +27,22 @@ export function PublishOtpDialog() {
         setPendingCount(count)
         if (!count) { setOpen(false); deferred.current = false }
         else if (!deferred.current && !pathname.startsWith("/tasks")) setOpen(true)
+        return count
       } catch {
         // Retry transient connection failures without discarding pending requests.
       } finally { inFlight = false }
     }
     void poll()
-    const timer = setInterval(() => void poll(), 2000)
-    return () => { cancelled = true; clearInterval(timer) }
+    // 原先固定 2 秒轮询会把后端日志刷满（这个组件全局挂载，任务页也不放过）。
+    // 改成自适应：有待验证 5 秒一次，没有 60 秒一次，页面隐藏时也退到 60 秒。
+    let timerId = null
+    const tick = async () => {
+      const count = document.visibilityState === 'visible' ? await poll() : 0
+      if (cancelled) return
+      timerId = setTimeout(() => void tick(), Number(count) > 0 ? 5000 : 60000)
+    }
+    timerId = setTimeout(() => void tick(), 60000)
+    return () => { cancelled = true; if (timerId) clearTimeout(timerId) }
   }, [pathname])
   if (pathname.startsWith("/tasks")) return null
   const dismiss = () => { deferred.current = true; setOpen(false) }

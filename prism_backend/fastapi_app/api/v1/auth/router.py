@@ -3,6 +3,7 @@
 鎻愪緵鍚勫钩鍙扮殑鐧诲綍API
 """
 import asyncio
+import re
 import uuid
 import json
 from pathlib import Path
@@ -260,6 +261,12 @@ async def generate_qrcode(
 
     **NEW**: 浣跨敤 Automation Worker 鐙珛杩涚▼澶勭悊锛岃В鍐充簨浠跺惊鐜啿绐?
     """
+    # 微博没有扫码/Worker 登录通道：账号页走 /auth/login/browser/start?platform=weibo。
+    if platform == PlatformType.WEIBO:
+        raise HTTPException(
+            status_code=400,
+            detail="微博不支持扫码登录，请使用浏览器登录：/api/v1/auth/login/browser/start?platform=weibo",
+        )
     try:
         logger.info(f"[Login] QR generation started: platform={platform.value} account={account_id}")
 
@@ -291,12 +298,48 @@ async def generate_qrcode(
         for stale_id in stale_session_ids:
             await worker.cancel_session(stale_id)
 
+        if platform == PlatformType.BILIBILI and not session_id:
+            # Non-interactive biliup-compatible login (TV passport QR); no browser window, no biliup TTY menu.
+            import httpx
+            from uploader.bilibili_uploader import tv_qr_login
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    qr_url, auth_code = await tv_qr_login.request_auth_code(client)
+            except Exception as tv_error:
+                # Passport may refuse (e.g. HTTP 412 risk control); keep the existing browser QR path working.
+                logger.warning(f"[Login] Bilibili TV QR unavailable, using browser QR: {tv_error}")
+            else:
+                tv_session_id = str(uuid.uuid4())
+                async with login_sessions_lock:
+                    login_sessions[tv_session_id] = {"platform": platform, "account_id": account_id, "mode": "bilibili_tv",
+                                                     "auth_code": auth_code, "status": "waiting", "created_at": time.time()}
+                logger.info(f"[Login] Bilibili TV QR generated: session={tv_session_id[:8]}")
+                return QRCodeResponse(success=True, message="bilibili QR code generated", qr_id=tv_session_id,
+                                      qr_image=tv_qr_login.qr_data_url(qr_url), expires_in=180)
+
         # 璋冪敤 Worker 鐢熸垚浜岀淮鐮?
         from config.conf import get_playwright_headless
+
+        # 小红书 creator 站会用无头指纹做风控：无头时直接跳 website-login/error（300012
+        # 「当前网络存在风险」），登录框不渲染，抓不到二维码，只能截整页。同一账号同一 IP
+        # 改有头 4 秒就能出码，所以这里对该平台强制有头。显式传 headless 时以调用方为准。
+        from fastapi_app.services.login_headed import resolve_login_headless
+
+        # 登录是「人拿手机扫码」的场景，窗口必须出现在用户能看到的地方。
+        # Docker 版没有物理显示器，但桌面容器有 Xvfb 的 :99，worker 也共享这块屏；
+        # 有头渲染到 :99 后，VNC（镜像同一块 X 屏幕）里就能看到并直接点。
+        # 无头浏览器只把像素留在自己的离屏缓冲里，X 屏幕上没有窗口，VNC 无法显示——
+        # 这跟 IP/端口映射无关。显式传 headless 时以调用方为准。
+        resolved_headless = (
+            bool(headless) if headless is not None
+            else resolve_login_headless(platform=platform.value.lower(),
+                                        env_headless=get_playwright_headless())
+        )
+
         result = await worker.generate_qrcode(
             platform=platform.value.lower(),
             account_id=account_id,
-            headless=get_playwright_headless() if headless is None else bool(headless),
+            headless=resolved_headless,
             mode="browser",  # Formal login/distribution always uses the browser.
             login_role=login_role,
             session_id=session_id,
@@ -344,7 +387,7 @@ async def generate_qrcode(
 
 
 
-async def _poll_login_status_impl(session_id: str = Query(..., description="鐧诲綍浼氳瘽ID")):
+async def _poll_login_status_impl(session_id: str = Query(..., description="鐧诲綍浼氳瘽ID"), *, worker_result=None):
     """
     杞鐧诲綍鐘舵€?
 
@@ -356,13 +399,15 @@ async def _poll_login_status_impl(session_id: str = Query(..., description="鐧�
         raise HTTPException(status_code=404, detail="Session not found")
     platform = session["platform"]
     worker_session_id = session.get("worker_session_id", session_id)
+    if session.get("mode") == "bilibili_tv":
+        return await _poll_bilibili_tv_login(session_id, session)
 
     try:
         # 浣跨敤 Automation Worker 瀹㈡埛绔疆璇?
         from automation_worker.client import get_worker_client
         worker = get_worker_client()
 
-        result = await worker.poll_status(worker_session_id)
+        result = worker_result if worker_result is not None else await worker.poll_status(worker_session_id)
         status = result["status"]
         session["status"] = status
 
@@ -513,33 +558,96 @@ async def _poll_login_status_impl(session_id: str = Query(..., description="鐧�
             elif platform in (PlatformType.TIKTOK, PlatformType.YOUTUBE):
                 await _save_manual_browser_login(session, data)
 
-            async with login_sessions_lock:
-                login_sessions.pop(session_id, None)
+            if session.get("mode") != "douyin_sms":
+                async with login_sessions_lock:
+                    login_sessions.pop(session_id, None)
 
         return LoginStatusResponse(
             success=True,
             status=status,
             message=result.get("message", ""),
-            data=result if status == "confirmed" else ({"verification": result["verification"]} if result.get("verification") else None)
+            data=({"binding_saved": True} if session.get("mode") == "douyin_sms" else result) if status == "confirmed" else ({"verification": result["verification"]} if result.get("verification") else None)
         )
     except Exception as e:
         logger.error(f"[Login] Poll failed: platform={platform.value} session={session_id[:8]} error={str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
+async def _poll_via_worker_only(session_id: str):
+    """backend 内存里没有会话时，直接问 worker 真实状态。
+
+    backend 的 login_sessions 是进程内字典，重启会丢；但 worker 里的浏览器仍在，
+    扫码后的阶段变化（已扫码 / 需要身份验证 / 已确认）只在 worker 侧。
+    不回源就会表现为「后台浏览器已弹验证，前端还停在二维码」。
+    """
+    from automation_worker.client import get_worker_client
+
+    try:
+        result = await get_worker_client().poll_status(session_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="登录会话已结束或过期")
+
+    status = str(result.get("status") or "waiting")
+    data = result.get("data") or {}
+    message = result.get("message") or result.get("msg") or ""
+
+    # worker 明确报“会话不存在”时，才是真的结束了。
+    if status in ("not_found", "expired") and not data:
+        raise HTTPException(status_code=404, detail="登录会话已结束或过期")
+
+    # 验证类状态要透传给前端，否则前端不知道要去操作远程画面。
+    verification = result.get("verification") or data.get("verification")
+    payload = None
+    if verification:
+        payload = {"verification": verification}
+    elif result.get("risk") or data.get("risk"):
+        payload = {"verification": {"stage": "risk_control",
+                                    "message": message or "需要人工验证，请打开远程验证画面"}}
+
+    callback = result.get("sms_callback")
+    if isinstance(callback, dict) and callback.get("platform") == "douyin":
+        account_id = callback.get("account_id")
+        db = str(Path(settings.DATABASE_PATH).resolve())
+        if not isinstance(account_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", account_id) or callback.get("workspace_db") != db:
+            raise HTTPException(status_code=409, detail="短信会话不属于当前工作区，请重新登录")
+        async with login_sessions_lock:
+            current = login_sessions.get(session_id)
+            if current is None or current.get("restored_after_restart"):
+                current = {
+                    "platform": PlatformType.DOUYIN, "mode": "douyin_sms",
+                    "account_id": account_id, "worker_session_id": session_id, "created_at": time.time(),
+                }
+                login_sessions[session_id] = current
+        return await _poll_registered_login(session_id, current, worker_result=result)
+    if status == "confirmed":
+        # Missing correlation data: cannot safely save or leak a raw Worker result.
+        raise HTTPException(status_code=409, detail="平台已验证，但未找到绑定会话，请重新打开账号管理")
+    return LoginStatusResponse(success=True, status=status, message=message, data=payload)
+
+
 @router.get("/qrcode/poll", response_model=LoginStatusResponse, summary="Poll login status")
 async def poll_login_status(session_id: str = Query(...)):
     async with login_sessions_lock:
         session = login_sessions.get(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="登录会话已结束或过期")
-    # Serialize persistence for requests already in flight when login completes.
+    if session is None or session.get("restored_after_restart"):
+        return await _poll_via_worker_only(session_id)
+    return await _poll_registered_login(session_id, session)
+
+
+async def _poll_registered_login(session_id, session, worker_result=None):
+    # Serialize persistence and retain the receipt briefly for lost responses.
     async with session.setdefault("poll_lock", asyncio.Lock()):
         if session.get("confirmed_response") is not None:
+            if time.time() - session.get("confirmed_at", 0) > 120:
+                async with login_sessions_lock:
+                    if login_sessions.get(session_id) is session:
+                        login_sessions.pop(session_id, None)
+                raise HTTPException(status_code=404, detail="登录回执已过期，请查看账号列表")
             return session["confirmed_response"]
-        response = await _poll_login_status_impl(session_id)
+        response = await _poll_login_status_impl(session_id, worker_result=worker_result)
         if response.status == "confirmed":
             session["confirmed_response"] = response
+            session["confirmed_at"] = time.time()
         return response
 
 
@@ -547,39 +655,66 @@ async def poll_login_status(session_id: str = Query(...)):
 async def sms_verification(payload: SmsVerificationRequest):
     async with login_sessions_lock:
         session = login_sessions.get(payload.session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="登录会话已过期，请重新获取二维码")
     if payload.action == "submit" and not payload.code:
         raise HTTPException(status_code=422, detail="请输入验证码")
     from automation_worker.client import get_worker_client
+    # 同 _remote_login_proxy：backend 重启会清空内存会话，但 worker 里的浏览器还在。
+    # 内存缺失时不要直接 404，用 session_id 回源 worker 试一次（worker 会校验真实状态）。
+    worker_sid = (session or {}).get("worker_session_id", payload.session_id)
     try:
         response = await get_worker_client().sms_action(
-            session.get("worker_session_id", payload.session_id),
+            worker_sid,
             {"action": payload.action, "code": payload.code, "account_choice": payload.account_choice},
         )
     except Exception:
         raise HTTPException(status_code=502, detail="无法连接登录服务，请稍后重试")
     if response["status_code"] >= 400:
-        raise HTTPException(status_code=response["status_code"], detail=response["body"].get("error", "短信验证失败"))
+        err = response["body"].get("error", "短信验证失败")
+        if response["status_code"] == 404 and not session:
+            err = "登录会话已过期，请重新获取二维码"
+        raise HTTPException(status_code=response["status_code"], detail=err)
     return response["body"]
 
 
 from automation_worker.remote_login import PointerInput
 
 async def _remote_login_proxy(session_id, payload=None):
+    from automation_worker.client import get_worker_client
+
     session = login_sessions.get(session_id)
     # Creator sessions live in the worker, which validates their lifetime/page.
     if session_id.startswith('creator_'):
         session = {'worker_session_id': session_id}
-    if not session or session.get('confirmed_response'):
+
+    if session and session.get('confirmed_response'):
         raise HTTPException(404, '登录会话已过期或结束')
-    from automation_worker.client import get_worker_client
+
+    # backend 的 login_sessions 是进程内内存字典：backend 重启后条目会丢，
+    # 而 worker 里的浏览器和会话仍然活着。此时不能直接判 404（用户会表现为
+    # 「画面在但点不动」），先回源问 worker——它才是会话的真正持有者。
+    worker_sid = (session or {}).get('worker_session_id', session_id)
+
     try:
-        result = await get_worker_client().remote_login(session.get('worker_session_id', session_id), payload)
+        result = await get_worker_client().remote_login(worker_sid, payload)
     except Exception:
         raise HTTPException(502, '无法连接登录浏览器')
+
+    if result['status_code'] == 404:
+        # worker 也说没有：会话确实结束了（浏览器已关闭或超时）。
+        raise HTTPException(404, '登录会话已过期或结束')
     if result['status_code'] >= 400:
         raise HTTPException(result['status_code'], result['body'].get('detail', '登录浏览器不可用'))
+
+    # 回源成功：顺手把会话重新登记进内存，后续请求不必每次都回源。
+    if not session:
+        async with login_sessions_lock:
+            if payload is None:
+                # 读画面说明会话仍存活；登记一个最小条目，worker_session_id 指向真实会话。
+                login_sessions.setdefault(session_id, {
+                    'worker_session_id': worker_sid,
+                    'created_at': time.time(),
+                    'restored_after_restart': True,
+                })
     return result['body']
 
 @router.get('/qrcode/view/{session_id}')
@@ -593,11 +728,10 @@ async def remote_login_pointer(session_id: str, payload: PointerInput):
 @router.post("/sms/start", summary="Start browser SMS login")
 async def start_sms_login(payload: SmsLoginRequest):
     from automation_worker.client import get_worker_client
-    from config.conf import get_playwright_headless
     try:
         response = await get_worker_client().start_sms_login({
             "platform": payload.platform, "account_id": payload.account_id,
-            "phone": payload.phone, "headless": True, "login_role": payload.login_role,
+            "phone": payload.phone, "headless": None if payload.browser_display == "auto" else payload.browser_display == "remote", "login_role": payload.login_role,
         })
     except Exception:
         raise HTTPException(status_code=502, detail="无法连接短信登录服务")
@@ -611,6 +745,7 @@ async def start_sms_login(payload: SmsLoginRequest):
         login_sessions[data["session_id"]] = {
             "platform": PlatformType(payload.platform), "account_id": payload.account_id,
             "worker_session_id": data["session_id"], "status": "waiting", "created_at": time.time(),
+            "mode": "douyin_sms" if payload.platform == "douyin" else "sms",
         }
     return {"success": True, "qr_id": data["session_id"], "qr_image": "", "verification": data["verification"]}
 
@@ -640,26 +775,97 @@ async def unified_login(
     }
 
 
+async def _fetch_bilibili_user_info(mid: str, access_token: str = "") -> Dict[str, Any]:
+    """TV 扫码成功后补拉昵称与头像。
+
+    passport-tv-login 的确认回包只有 token_info（mid/access_token/refresh_token），
+    不含 uname/face；不补这一步账号会被存成名字 "-"、头像空。
+    """
+    if not mid:
+        return {}
+    # TV 扫码 token 调 web 接口（wbi/acc/info -403、web nav -101）都会被拒；
+    # app 端 myinfo 用 TV appkey 签名可以正常返回昵称/头像（2026-11-18 实测）。
+    access_token = access_token or ""
+    try:
+        import httpx
+        from uploader.bilibili_uploader import tv_qr_login
+        params = tv_qr_login.sign({"access_key": access_token, "mid": mid})
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get(
+                "https://api.bilibili.com/x/space/myinfo", params=params,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 PrismLogin/1.0"},
+            )
+            payload = response.json()
+            if payload.get("code") == 0:
+                info = payload.get("data") or {}
+                if info.get("name"):
+                    return {
+                        "user_id": str(info.get("mid") or mid),
+                        "name": info.get("name") or "",
+                        "avatar": info.get("face") or "",
+                    }
+            logger.warning(f"[Login] bilibili app myinfo code={payload.get('code')} msg={payload.get('message')}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[Login] bilibili app myinfo failed: {exc}")
+    return {}
+
+
+async def _poll_bilibili_tv_login(session_id: str, session: dict) -> LoginStatusResponse:
+    import httpx
+    from uploader.bilibili_uploader import tv_qr_login
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            status, data, message = await tv_qr_login.poll(client, session["auth_code"])
+    except Exception as e:
+        logger.error(f"[Login] Bilibili TV poll failed: session={session_id[:8]} error={e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    session["status"] = status
+    if status == "confirmed":
+        token_info = data.get("token_info") or {}
+        mid = str(token_info.get("mid") or data.get("mid") or "")
+        access_token = str(token_info.get("access_token") or "")
+        # TV 回包没有昵称/头像，必须补拉一次，否则账号名字会是 "-"
+        profile = await _fetch_bilibili_user_info(mid, access_token)
+        user_info = {
+            "user_id": mid,
+            "name": profile.get("name") or "",
+            "username": profile.get("name") or "",
+            "avatar": profile.get("avatar") or "",
+        }
+        await _save_bilibili_login(session, {"biliup_login": tv_qr_login.to_biliup_cookie_file(data),
+                                              "user_info": user_info})
+        async with login_sessions_lock:
+            login_sessions.pop(session_id, None)
+    elif status in ("expired", "failed"):
+        async with login_sessions_lock:
+            login_sessions.pop(session_id, None)
+    return LoginStatusResponse(success=status != "failed", status=status, message=message)
+
+
 async def _save_bilibili_login(session: dict, login_data: dict):
     """Save Bilibili login data."""
     try:
         account_id = session["account_id"]
-        cookies_list = _normalize_cookie_list(login_data.get("cookies"))
         user_info = login_data.get("user_info", {}) or {}
-
-        cookie_data = {
-            "cookie_info": {
-                "cookies": cookies_list
-            },
-            "token_info": {
-                "user_id": user_info.get("user_id", "")
-            },
-            "user_info": {
-                "user_id": user_info.get("user_id", ""),
-                "username": user_info.get("username", ""),
-                "avatar": user_info.get("avatar", "")
-            }
+        user_info_block = {
+            "user_id": user_info.get("user_id", ""),
+            "username": user_info.get("username", ""),
+            "avatar": user_info.get("avatar", ""),
         }
+        if login_data.get("biliup_login"):
+            # TV QR login already returns biliup's own cookie-file shape (token_info with access/refresh token).
+            cookie_data = {**login_data["biliup_login"], "user_info": user_info_block}
+        else:
+            cookies_list = _normalize_cookie_list(login_data.get("cookies"))
+            cookie_data = {
+                "cookie_info": {
+                    "cookies": cookies_list
+                },
+                "token_info": {
+                    "user_id": user_info.get("user_id", "")
+                },
+                "user_info": user_info_block,
+            }
 
         user_info = _fill_user_info_from_cookie("bilibili", cookie_data, user_info)
 
@@ -996,11 +1202,20 @@ async def _save_tencent_login(session: dict, login_data: dict):
 
 @router.delete("/sessions/{session_id}", summary="Delete login session")
 async def delete_session(session_id: str):
-    """Delete a login session and stop its login process/browser on the worker."""
+    """Delete a login session and stop its login process/browser on the worker.
+
+    浏览器面板也用它结束「创作者中心」会话：不在 login_sessions 里时，
+    直接让 Worker 关闭同名的登录会话/创作者中心浏览器。
+    """
     async with login_sessions_lock:
         session = login_sessions.pop(session_id, None)
     if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
+        from automation_worker.client import get_worker_client
+        worker = get_worker_client()
+        closed = await worker.close_creator_center(session_id)
+        cancelled = False if closed else await worker.cancel_session(session_id)
+        # 会话已不存在也视为成功，前端据此从列表移除
+        return {"success": True, "closed": bool(closed or cancelled)}
 
     # Stop the Worker's login process / browser for this session, otherwise it
     # keeps running in the background after the user cancels.
@@ -1013,6 +1228,16 @@ async def delete_session(session_id: str):
         logger.warning(f"[Login] Cancel worker session failed for {session_id}: {e}")
 
     return {"success": True, "message": "Session deleted and login process stopped"}
+
+
+@router.post("/sessions/close-creator-centers", summary="关闭所有创作者中心会话")
+async def close_all_creator_centers():
+    """切换创作者中心浏览器后立即生效：关闭所有活跃的创作者中心浏览器会话。"""
+    from automation_worker.client import get_worker_client
+
+    worker = get_worker_client()
+    closed = await worker.close_all_creator_centers()
+    return {"success": bool(closed)}
 
 
 @router.get("/sessions/cleanup", summary="Cleanup expired sessions")

@@ -5,6 +5,7 @@
 - 仅更新 login_status 字段，不影响其他功能
 """
 import asyncio
+import os
 import random
 import sqlite3
 import json
@@ -26,6 +27,7 @@ PLATFORM_CREATOR_URLS = {
     "bilibili": "https://member.bilibili.com/platform/home",
     "tiktok": "https://www.tiktok.com/tiktokstudio",
     "youtube": "https://studio.youtube.com",
+    "weibo": "https://weibo.com/",
 }
 
 
@@ -41,7 +43,7 @@ class LoginStatusChecker:
         self.rotation_index = 0
 
         # Automation Worker URL
-        self.worker_url = "http://127.0.0.1:7001"
+        self.worker_url = os.environ.get("AUTOMATION_WORKER_URL", "http://127.0.0.1:7001").rstrip("/")
 
     def _ensure_login_status_column(self):
         """确保 login_status 字段存在"""

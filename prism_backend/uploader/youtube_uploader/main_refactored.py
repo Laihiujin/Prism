@@ -482,8 +482,12 @@ class YouTubeVideo(BaseVideoUploader):
         await page.locator("#title-textarea").wait_for(state="visible", timeout=120000)
 
         # 3) 标题
+        if len(self.title or "") > 100:
+            raise ValueError(
+                f"YouTube 标题共 {len(self.title)} 字，超过上限 100 字，不会自动截断。"
+            )
         youtube_logger.info(_msg("✍️", "填写标题"))
-        await _fill_editable(page, "#title-textarea #textbox", self.title[:100])
+        await _fill_editable(page, "#title-textarea #textbox", self.title)
 
         # 4) 简介
         if self.description.strip():
@@ -540,8 +544,17 @@ class YouTubeVideo(BaseVideoUploader):
                 await _click_if_present(page, "#toggle-button", 6000)
                 await page.wait_for_timeout(800)
                 tag_input = page.locator("#tags-container #text-input, ytcp-form-input-container#tags-container input").first
+                tag_text = ",".join(self.tags)
+                if len(self.tags) > 15:
+                    raise ValueError(
+                        f"YouTube 标签 {len(self.tags)} 个，超过上限 15 个，不会自动截断：{self.tags}"
+                    )
+                if len(tag_text) > 500:
+                    raise ValueError(
+                        f"YouTube 标签合计 {len(tag_text)} 字，超过上限 500 字，不会自动截断。"
+                    )
                 await tag_input.click()
-                await tag_input.type(",".join(self.tags)[:500] + ",", delay=4)
+                await tag_input.type(tag_text + ",", delay=4)
             except Exception as exc:
                 youtube_logger.warning(_msg("⚠️", f"标签填写跳过（不影响发布）: {exc}"))
 

@@ -32,10 +32,13 @@ class FileService:
     """Service layer for file management operations"""
 
     def __init__(self):
-        self.video_dir = Path(settings.VIDEO_FILES_DIR)
-        self.video_dir.mkdir(parents=True, exist_ok=True)
-        self.covers_dir = self.video_dir / "covers"
-        self.covers_dir.mkdir(parents=True, exist_ok=True)
+        from fastapi_app.services import storage_locations
+
+        # 素材目录由"系统设置 → 存储位置"决定（一个根目录 + 视频/图片/封面三个子目录）
+        self.storage_roots = storage_locations.ensure_directories()
+        self.video_dir = self.storage_roots["video"]
+        self.image_dir = self.storage_roots["image"]
+        self.covers_dir = self.storage_roots["cover"]
 
     def _cover_rel_path(self, filename: str) -> str:
         return str(Path("covers") / filename).replace("\\", "/")
@@ -179,6 +182,19 @@ class FileService:
             extract_first_frame(resolved, str(out_path), overwrite=True)
         return self._cover_rel_path(out_name)
 
+    _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+    _VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v"}
+
+    @classmethod
+    def _infer_kind(cls, filename: str) -> Optional[str]:
+        """按文件名推断素材用途：图片分 cover/image，视频返回 None。"""
+        suffix = Path(str(filename or "")).suffix.lower()
+        if suffix in cls._VIDEO_SUFFIXES:
+            return None
+        if suffix in cls._IMAGE_SUFFIXES:
+            return "cover" if "封面" in str(filename) else "image"
+        return None
+
     def _ensure_file_record_columns(self, cursor, db) -> None:
         # Ensure base table exists (dashboard may have created an older/partial schema)
         cursor.execute("""
@@ -249,6 +265,9 @@ class FileService:
             to_add.append("ALTER TABLE file_records ADD COLUMN ai_tags TEXT")
         if "ai_generated_at" not in columns:
             to_add.append("ALTER TABLE file_records ADD COLUMN ai_generated_at TIMESTAMP")
+        # 素材用途：image（图文图片）/ cover（视频封面）。视频行留空。
+        if "kind" not in columns:
+            to_add.append("ALTER TABLE file_records ADD COLUMN kind TEXT")
 
         for sql in to_add:
             try:
@@ -258,6 +277,22 @@ class FileService:
                 pass
         if to_add:
             db.commit()
+
+        # 回填 kind（幂等，只碰还没分类的行）：文件名带「封面」的图片算封面，
+        # 其余图片算图文图片；视频保持 None，由扩展名在读取时判断。
+        try:
+            cursor.execute(
+                "UPDATE file_records SET kind = 'cover' "
+                "WHERE kind IS NULL AND filename LIKE '%封面%'"
+            )
+            cursor.execute(
+                "UPDATE file_records SET kind = 'image' WHERE kind IS NULL AND ("
+                "filename LIKE '%.png' OR filename LIKE '%.jpg' OR filename LIKE '%.jpeg' "
+                "OR filename LIKE '%.gif' OR filename LIKE '%.bmp' OR filename LIKE '%.webp')"
+            )
+            db.commit()
+        except Exception:
+            pass
 
     def _probe_duration_seconds(self, file_path: str) -> Optional[float]:
         """Compatibility wrapper; prefer `_probe_video_metadata` for full info."""
@@ -284,6 +319,19 @@ class FileService:
             resolved = resolve_video_file(raw)
             if resolved and Path(resolved).exists():
                 return resolved
+        except Exception:
+            pass
+
+        # 素材可能分布在视频/图片/封面三个目录（以及历史目录），按候选顺序找
+        try:
+            from fastapi_app.services import storage_locations
+
+            for candidate in storage_locations.candidate_paths(raw):
+                if candidate.is_file():
+                    return str(candidate)
+            fallback = storage_locations.resolve_relative(raw)
+            if fallback and fallback.is_file():
+                return str(fallback)
         except Exception:
             pass
 
@@ -368,6 +416,7 @@ class FileService:
         status: Optional[str] = None,
         group: Optional[str] = None,
         keyword: Optional[str] = None,
+        kind: Optional[str] = None,
         skip: int = 0,
         limit: int = 0
     ) -> FileListResponse:
@@ -387,6 +436,9 @@ class FileService:
                 kw = f"%{keyword}%"
                 where.append("(filename LIKE :kw OR title LIKE :kw OR description LIKE :kw OR tags LIKE :kw OR note LIKE :kw)")
                 params["kw"] = kw
+            if kind:
+                where.append("kind = :kind")
+                params["kind"] = kind
 
             where_sql = " AND ".join(where)
             order_sql = " ORDER BY upload_time DESC, id DESC"
@@ -431,6 +483,7 @@ class FileService:
                         video_height=row_dict.get("video_height"),
                         aspect_ratio=row_dict.get("aspect_ratio"),
                         orientation=row_dict.get("orientation"),
+                kind=row_dict.get("kind"),
                     )
                 )
 
@@ -450,6 +503,10 @@ class FileService:
         if group:
             query += " AND group_name = ?"
             params.append(group)
+
+        if kind:
+            query += " AND kind = ?"
+            params.append(kind)
 
         # 添加全局搜索功能（文件名、标题、描述、标签）
         if keyword:
@@ -545,6 +602,7 @@ class FileService:
                 video_height=row_dict.get("video_height"),
                 aspect_ratio=row_dict.get("aspect_ratio"),
                 orientation=row_dict.get("orientation"),
+                kind=row_dict.get("kind"),
             ))
 
         return FileListResponse(total=total, items=files)
@@ -585,6 +643,7 @@ class FileService:
                 video_height=row_dict.get("video_height"),
                 aspect_ratio=row_dict.get("aspect_ratio"),
                 orientation=row_dict.get("orientation"),
+                kind=row_dict.get("kind"),
             )
 
         cursor = db.cursor()
@@ -621,6 +680,7 @@ class FileService:
             video_height=row_dict.get("video_height"),
             aspect_ratio=row_dict.get("aspect_ratio"),
             orientation=row_dict.get("orientation"),
+            kind=row_dict.get("kind"),
         )
 
     async def save_file_record(
@@ -630,9 +690,12 @@ class FileService:
         file_path: str,
         filesize_mb: float,
         note: Optional[str] = None,
-        group_name: Optional[str] = None
+        group_name: Optional[str] = None,
+        kind: Optional[str] = None
     ) -> int:
-        """Save file record to database"""
+        """Save file record to database."""
+        if kind is None:
+            kind = self._infer_kind(filename)
         if mysql_enabled():
             warnings.warn("SQLite file_records path is deprecated; using MySQL via DATABASE_URL", DeprecationWarning)
             upload_time = now_beijing_iso()
@@ -732,8 +795,8 @@ class FileService:
         cursor.execute("""
             INSERT INTO file_records (
                 filename, file_path, filesize, upload_time, status, note, group_name, title, duration,
-                video_width, video_height, aspect_ratio, orientation
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                video_width, video_height, aspect_ratio, orientation, kind
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             filename,
             file_path,
@@ -748,6 +811,7 @@ class FileService:
             video_height,
             aspect_ratio,
             orientation,
+            kind,
         ))
 
         db.commit()

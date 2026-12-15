@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -392,27 +393,126 @@ def _pm2_env() -> dict:
     return env
 
 
+def _pm2_monitor(env: dict) -> list[dict] | None:
+    """Read PM2 without implicitly spawning a daemon."""
+    # axon retries missing endpoints instead of forwarding ENOENT to launchRPC.
+    # Probe the actual endpoint first so a cold start can create its daemon.
+    script = (
+        "const p=require('pm2');setTimeout(()=>process.exit(2),8000).unref();"
+        "const socket=require('node:net').createConnection(p.Client.rpc_socket_file);"
+        "socket.once('error',e=>{if(['ENOENT','ECONNREFUSED'].includes(e.code)){console.log('[]');process.exit(0)}"
+        "console.error(e.code);process.exit(1)});"
+        "socket.once('connect',()=>{socket.destroy();p.Client.launchRPC(e=>{if(e)process.exit(1);"
+        "p.Client.executeRemote('getMonitorData',{},(e,rows)=>{if(e||!Array.isArray(rows))process.exit(1);"
+        "console.log(JSON.stringify(rows.map(({name,pm_id,pm2_env:x})=>"
+        "({name,id:pm_id,cwd:x.pm_cwd,status:x.status==='waiting restart'&&x.created_at===null?'errored':x.status,"
+        "restarts:x.restart_time,exit_code:x.exit_code}))));"
+        "p.Client.disconnectRPC(()=>process.exit(0))})})})"
+    )
+    result = _run([shutil.which("node") or "node", "-e", script], env=env,
+                  capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        return None
+
+
+def _start_pm2_services(pm2: str, names: list[str], env: dict) -> bool:
+    config = str(REPO_ROOT / "ecosystem.config.js")
+    command = [pm2]
+    if os.name == "nt":
+        # The Windows pipe can belong to a different PM2 daemon despite PM2_HOME.
+        # Validate ownership before sending any command to an existing process.
+        node = shutil.which("node") or "node"
+        cli = REPO_ROOT / "node_modules" / "pm2" / "bin" / "pm2"
+        if cli.is_file():
+            command = [node, str(cli)]
+        rows = _pm2_monitor(env)
+        if rows is None:
+            _log("[ERROR] 无法读取 Windows PM2 控制管道，无法核对进程归属")
+            return False
+        if rows:
+            config_result = _run([node, "-e", "const p=require('path');"
+                                  "console.log(JSON.stringify(Object.fromEntries(require(process.argv[1]).apps"
+                                  ".map(a=>[a.name,p.resolve(a.cwd||'.')]))))", config],
+                                 env=env, capture_output=True, text=True, check=False)
+            if config_result.returncode != 0:
+                _log("[ERROR] 无法读取 PM2 服务配置")
+                return False
+            try:
+                expected = json.loads(config_result.stdout)
+            except ValueError:
+                _log("[ERROR] PM2 服务配置未返回有效数据")
+                return False
+            registered = {}
+            for row in rows:
+                name = row["name"]
+                if name not in names:
+                    continue
+                cwd = row.get("cwd")
+                if name in registered or not cwd or not expected.get(name) or (
+                    os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(expected[name]))
+                ):
+                    _log(f"[ERROR] PM2 服务归属不明确: {name}")
+                    return False
+                registered[name] = row
+
+            # A PM2 ecosystem start restarts online apps and retains the executable
+            # for existing registrations. Replace only failed registrations.
+            names = [name for name in names if registered.get(name, {}).get("status") in {None, "errored", "stopped"}]
+            for name in names:
+                row = registered.get(name, {})
+                if row.get("status") != "errored" and not row.get("exit_code"):
+                    continue
+                _log(f"按当前配置重新登记 PM2 服务: {name}")
+                if _run([*command, "delete", str(row["id"])], check=False, env=env).returncode != 0:
+                    _log(f"[ERROR] 无法清理 PM2 失败登记: {name}")
+                    return False
+
+    if not names:
+        return True
+    if _run([*command, "start", config, "--only", ",".join(names), "--update-env"],
+            check=False, env=env).returncode != 0:
+        _log("[ERROR] PM2 启动命令失败: " + ", ".join(names))
+        return False
+    return True
+
+
+def _pm2_service_status(name: str, row: dict) -> str:
+    status = row.get("status", "missing")
+    code = row.get("exit_code")
+    if status != "online" and code:
+        status += f" (exit 0x{code & 0xffffffff:08X})" if os.name == "nt" else f" (exit {code})"
+    return f"{name}={status}"
+
+
 def _verify_started_services(names: list[str], timeout: int = 120) -> bool:
     """Require every enabled process to stay online without restarting."""
-    script = (
-        "const p=require('pm2');p.connect(e=>{if(e)process.exit(1);"
-        "p.list((e,rows)=>{if(e)process.exit(1);console.log(JSON.stringify(rows.map(x=>"
-        "({name:x.name,status:x.pm2_env.status,restarts:x.pm2_env.restart_time}))));p.disconnect()})})"
-    )
     deadline = time.monotonic() + timeout
     stable_since = None
     last = {}
     previous_counts = None
+    # PM2 may report "stopped" briefly while relaunching an app.
+    stopped_streak: dict[str, int] = {}
+    stopped_streak_limit = 5  # 5 samples x 2s ≈ 10s of continuous "stopped"
+    env = _pm2_env()
     while time.monotonic() < deadline:
-        result = _run([shutil.which("node") or "node", "-e", script], env=_pm2_env(),
-                      capture_output=True, text=True, check=False)
-        try:
-            last = {row["name"]: row for row in json.loads(result.stdout)}
-        except (ValueError, TypeError):
-            last = {}
-        failed = [name for name in names if last.get(name, {}).get("status") == "stopped"]
+        last = {row["name"]: row for row in _pm2_monitor(env) or []}
+        crashed = [name for name in names if last.get(name, {}).get("status") == "errored"]
+        if crashed:
+            _log("[ERROR] PM2 服务启动失败: " + ", ".join(_pm2_service_status(name, last[name]) for name in crashed))
+            return False
+        stopped_now = {name for name in names if last.get(name, {}).get("status") == "stopped"}
+        for name in list(stopped_streak):
+            if name not in stopped_now:
+                del stopped_streak[name]
+        for name in stopped_now:
+            stopped_streak[name] = stopped_streak.get(name, 0) + 1
+        failed = [name for name in names if stopped_streak.get(name, 0) >= stopped_streak_limit]
         if failed:
-            _log("[ERROR] 服务恢复后仍已停止: " + ", ".join(failed))
+            _log("[ERROR] 服务恢复后仍已停止: " + ", ".join(_pm2_service_status(name, last[name]) for name in failed))
             return False
         counts = {name: last.get(name, {}).get("restarts", 0) for name in names}
         if counts != previous_counts:
@@ -435,11 +535,51 @@ def _verify_started_services(names: list[str], timeout: int = 120) -> bool:
             stable_since = None
         time.sleep(2)
     _log("[ERROR] 服务启动验证超时: " + ", ".join(
-        f"{name}={last.get(name, {}).get('status', 'missing')}" for name in names))
+        _pm2_service_status(name, last.get(name, {})) for name in names))
     return False
 
 
+@contextmanager
+def _startup_lock():
+    """Serialize lifecycle transactions only, never requests/browser task pools."""
+    directory = REPO_ROOT / "runtime-data"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".startup.lock").open("a+b") as stream:
+        stream.seek(0, 2)
+        if stream.tell() == 0:
+            stream.write(b"0")
+            stream.flush()
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                stream.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Another Prism startup is still active; no duplicate stack started")
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
 def _pm2_start() -> int:
+    with _startup_lock():
+        return _pm2_start_locked()
+
+
+def _pm2_start_locked() -> int:
     """用 PM2 拉起整套服务（假定环境已就绪）。"""
     pm2 = _pm2_bin()
     if pm2 is None:
@@ -450,45 +590,38 @@ def _pm2_start() -> int:
     py = str(_runtime_python())
     runtime = str(REPO_ROOT / "scripts" / "prism_runtime.py")
 
-    _run([pm2, "delete", "all"], check=False, env=env)
-    _run([py, runtime, "prepare"], check=False, env=env, capture_output=True)
+    # Discover before starting anything. Never delete a healthy stack to start it.
+    if _run([py, runtime, "prepare"], check=False, env=env, capture_output=True).returncode != 0:
+        _log("[ERROR] 后端地址发现失败（可能存在多个实例）；未改动运行中的服务")
+        return 1
+    state = json.loads((REPO_ROOT / "runtime-data" / "runtime.json").read_text(encoding="utf-8"))
+    backend_running = state.get("source") == "discovered"
 
     _log("启动 PM2 栈（Redis + 后端 ...）")
     # An externally managed Redis may already own 6379; do not start a competing server.
-    core = "prism-backend" if _redis_status()[0] else "prism-redis,prism-backend"
-    if _run([pm2, "start", str(REPO_ROOT / "ecosystem.config.js"), "--only", core, "--update-env"], check=False, env=env).returncode != 0:
+    core = [] if _redis_status()[0] else ["prism-redis"]
+    if backend_running:
+        _log("复用唯一健康后端: " + state["backend_url"])
+    else:
+        core.append("prism-backend")
+    if core and not _start_pm2_services(pm2, core, env):
         return 1
     if _run([py, runtime, "health", "--timeout", "60"], check=False, env=env, capture_output=True).returncode != 0:
-        _log("[WARN] 后端未绑定所选端口，重选端口并重试一次 ...")
-        _run([pm2, "delete", "prism-backend"], check=False, env=env)
-        _run([py, runtime, "prepare"], check=False, env=env, capture_output=True)
-        _run([pm2, "start", str(REPO_ROOT / "ecosystem.config.js"), "--only", "prism-backend", "--update-env"], check=False, env=env)
-        if _run([py, runtime, "health", "--timeout", "60"], check=False, env=env, capture_output=True).returncode != 0:
-            _log("[ERROR] 后端健康检查仍失败")
-            return 1
+        _log("[ERROR] 所选后端未就绪；保留地址与进程供诊断，不再自动换端口")
+        return 1
 
     _log("启动其余服务（Worker/Celery/前端/Persona/Hermes ...）")
-    services = ["prism-worker", "prism-celery", "prism-frontend", "prism-recovery", "prism-cms"]
-    cms_config = REPO_ROOT / "runtime-data" / "cms" / "config.json"
-    if cms_config.exists() and json.loads(cms_config.read_text(encoding="utf-8")).get("publicEnabled"):
-        services.append("prism-cms-tunnel")
+    services = ["prism-worker", "prism-celery", "prism-frontend", "prism-recovery"]
     optional = {
-        "persona-api": Path(os.environ.get("PRISM_COMPONENT_ENV_DIR", REPO_ROOT / "prism_components")) / "persona" / ("Scripts/persona.exe" if os.name == "nt" else "bin/persona"),
-        "persona-proxy": REPO_ROOT / "tools" / "persona-studio" / "proxies" / "mihomo",
-        "persona-dashboard": Path(os.environ.get("PRISM_PERSONA_SOURCE", REPO_ROOT / "tools" / "persona-studio")) / "dashboard" / "node_modules" / "vite" / "bin" / "vite.js",
         "hermes-dashboard": Path(os.environ.get("PRISM_COMPONENT_ENV_DIR", REPO_ROOT / "prism_components")) / "hermes" / ("Scripts/hermes.exe" if os.name == "nt" else "bin/hermes"),
         "hermes-webui": Path(os.environ.get("PRISM_HERMES_WEBUI_SOURCE", REPO_ROOT / "tools" / "hermes-webui")) / "server.py",
-        "deepseek-harness": REPO_ROOT / "tools" / "deepseek-harness" / "apps" / "cli" / "lib" / "bin.js",
     }
     for name, entry in optional.items():
         if entry.is_file():
             services.append(name)
         else:
             _log(f"跳过尚未安装的可选服务: {name}")
-    result = _run([pm2, "start", str(REPO_ROOT / "ecosystem.config.js"), "--only",
-          ",".join(services),
-          "--update-env"], check=False, env=env)
-    if result.returncode != 0 or not _verify_started_services(core.split(",") + services):
+    if not _start_pm2_services(pm2, services, env) or not _verify_started_services(core + services):
         return 1
 
     try:

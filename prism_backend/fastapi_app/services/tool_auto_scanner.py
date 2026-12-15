@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import textwrap
 from pathlib import Path
@@ -176,9 +177,9 @@ def _make_handler(module_dotted: str, func_name: str):
     async def handler(**kwargs: Any) -> Any:
         import importlib
 
-        mod = importlib.import_module(module_dotted)
+        mod = await asyncio.to_thread(importlib.import_module, module_dotted)
         fn = getattr(mod, func_name)
-        res = fn(**kwargs)
+        res = await fn(**kwargs) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **kwargs)
         if inspect.isawaitable(res):
             res = await res
         return res if isinstance(res, dict) else {"output": res}

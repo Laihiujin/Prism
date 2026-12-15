@@ -1,8 +1,11 @@
 """
 Xiaohongshu Platform Adapter - 小红书平台适配器
 
-Playwright扫码实现
-复制自: prism_backend/fastapi_app/api/v1/auth/services.py::XiaohongshuLoginService
+Playwright扫码实现。
+✅ 这是小红书扫码登录的**生产实现**（worker.py 的 PLATFORM_ADAPTERS 指向本文件）。
+
+历史来源: fastapi_app/api/v1/auth/services.py::XiaohongshuLoginService
+  —— 那份旧实现已标注为死代码，不参与任何实际链路，请勿再去修改它。
 """
 import asyncio
 import uuid
@@ -40,10 +43,13 @@ class XiaohongshuAdapter(PlatformAdapter):
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform=self.platform_name,
-                account_id=self.account_id,
+                account_id=None,
                 headless=self.headless,
+                force_ephemeral=True,
+                disable_proxy=True,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
-                launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
+                launch_kwargs={"args": ["--disable-blink-features=AutomationControlled"]},
+                engine_override="chromium",  # 登录二维码固定 chromium 无头，且不复用账号 profile
             )
             page = await context.new_page()
 
@@ -65,7 +71,7 @@ class XiaohongshuAdapter(PlatformAdapter):
                 if switch:
                     await switch.click()
                 else:
-                    btn = await page.get_by_text("扫码登录").element_handle()
+                    btn = await page.get_by_text("扫码登录").element_handle(timeout=3000)
                     if btn:
                         await btn.click()
             except Exception:

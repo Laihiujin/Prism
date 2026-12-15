@@ -28,12 +28,16 @@ PLATFORM_NAMES: Dict[int, str] = {
     6: "tiktok",
     7: "youtube",
     8: "baijiahao",
+    10: "weibo",
 }
 PLATFORM_CODES: Dict[str, int] = {v: k for k, v in PLATFORM_NAMES.items()}
 PLATFORM_ALIASES: Dict[str, str] = {
     "tencent": "channels",
     "wechat": "channels",
     "weixin": "channels",
+    "wechat-mp": "wechat_mp",
+    "wechat_service": "wechat_mp",
+    "mp": "wechat_mp",
 }
 
 
@@ -154,6 +158,43 @@ FAST_CHECKS: Dict[str, Dict[str, Any]] = {
             (r.get("data") or {}).get("uname") or "",
             (r.get("data") or {}).get("face") or "",
         ),
+    },
+    "weibo": {
+        "method": "GET",
+        "url": "https://weibo.com/ajax/setting/getUserInfo",
+        "domain_filter": "weibo.com",
+        "headers": {
+            "Referer": "https://weibo.com/",
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        # 微博 ajax 接口偶尔较慢：单独放宽到 10s，其它平台仍用调用方 timeout。
+        "timeout": 10.0,
+        "ok_key": lambda r: bool(
+            (((r.get("data") or {}).get("user") or {}).get("id"))
+            or (((r.get("data") or {}).get("user") or {}).get("screen_name"))
+            or ((r.get("data") or {}).get("id"))
+            or ((r.get("data") or {}).get("screen_name"))
+        ),
+        "extract": lambda r: (
+            str((((r.get("data") or {}).get("user") or r.get("data") or {}).get("id")) or ""),
+            (((r.get("data") or {}).get("user") or r.get("data") or {}).get("screen_name")) or "",
+            (
+                (((r.get("data") or {}).get("user") or r.get("data") or {}).get("avatar_large"))
+                or (((r.get("data") or {}).get("user") or r.get("data") or {}).get("profile_image_url"))
+                or ""
+            ),
+        ),
+    },
+    "wechat_mp": {
+        "method": "GET",
+        "url": "https://mp.weixin.qq.com/",
+        "domain_filter": "weixin.qq.com",
+        "headers": {
+            "Referer": "https://mp.weixin.qq.com/",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        "timeout": 10.0,
     },
 }
 
@@ -320,7 +361,131 @@ def _default_domain(platform: str) -> str:
         "douyin": ".douyin.com",
         "kuaishou": ".kuaishou.com",
         "bilibili": ".bilibili.com",
+        "weibo": ".weibo.com",
+        "wechat_mp": ".mp.weixin.qq.com",
     }.get(platform, "")
+
+
+# 微博未登录时常见的响应特征（HTML 访客页 / 登录跳转 / JSON 提示）。
+_WEIBO_LOGIN_TEXT_MARKERS = (
+    "sina visitor system",
+    "passport.weibo.com",
+    "login.sina.com",
+    "请先登录",
+    "请登录",
+    "需要登录",
+    "未登录",
+    "登录后",
+)
+
+
+def _weibo_text_means_logged_out(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in _WEIBO_LOGIN_TEXT_MARKERS)
+
+
+def _weibo_profile_from_payload(payload: Any) -> Dict[str, str]:
+    """从微博 ajax/profile/info 响应里提取 user_id/name/avatar（容错，取不到给空串）。"""
+    result = {"user_id": "", "name": "", "avatar": ""}
+    if not isinstance(payload, dict):
+        return result
+    data = payload.get("data")
+    user: Any = None
+    if isinstance(data, dict):
+        user = data.get("user") if isinstance(data.get("user"), dict) else data
+    elif isinstance(payload.get("user"), dict):
+        user = payload.get("user")
+    if not isinstance(user, dict):
+        return result
+    uid = user.get("id")
+    if uid is None or str(uid).strip() == "":
+        uid = user.get("idstr") or user.get("user_id")
+    if uid is not None and str(uid).strip():
+        result["user_id"] = str(uid).strip()
+    name = user.get("screen_name") or user.get("name")
+    if name:
+        result["name"] = str(name)
+    avatar = user.get("avatar_large") or user.get("profile_image_url") or user.get("avatar_hd")
+    if avatar:
+        result["avatar"] = str(avatar)
+    return result
+
+
+def _weibo_validation_result(response: Any, elapsed_ms: int, include_raw: bool = False) -> Dict[str, Any]:
+    """把微博 ajax/profile/info 响应解释为 valid / expired / error 三态。"""
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    try:
+        text = response.text or ""
+    except Exception:
+        text = ""
+    base: Dict[str, Any] = {
+        "platform": "weibo",
+        "elapsed_ms": elapsed_ms,
+        "http_status": status_code,
+        "source": "http",
+    }
+
+    def _expired(note: str) -> Dict[str, Any]:
+        return {
+            **base,
+            "status": "expired",
+            "ok": False,
+            "user_id": None,
+            "name": None,
+            "avatar": None,
+            "note": note,
+        }
+
+    if status_code >= 400:
+        return {**base, "status": "error", "ok": False, "error": f"HTTP {status_code}"}
+    # 302/跳转登录页 / 访客页：登录态已失效。
+    if 300 <= status_code < 400 or _weibo_text_means_logged_out(text):
+        return _expired("login required")
+    try:
+        data = response.json()
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return {**base, "status": "error", "ok": False, "error": "微博接口返回非 JSON"}
+    profile = _weibo_profile_from_payload(data)
+    if profile["user_id"] or profile["name"]:
+        result = {**base, "status": "valid", "ok": True, **profile}
+        if include_raw:
+            result["data"] = data
+        return result
+    # 微博未登录/Cookie 失效的标准 JSON 信号：ok == -100 或 url 指向 passport/login 页。
+    redirect_url = str(data.get("url") or "")
+    if data.get("ok") == -100 or _weibo_text_means_logged_out(redirect_url):
+        return _expired("login required (ok=-100)")
+    message = str(data.get("message") or "")
+    if _weibo_text_means_logged_out(message) or "login" in message.lower():
+        return _expired("login required")
+    # JSON 正常但没有任何用户信息：判为 error，不误判 expired。
+    return {**base, "status": "error", "ok": False, "error": "微博接口未返回用户信息"}
+
+
+def _wechat_mp_validation_result(response: Any, elapsed_ms: int) -> Dict[str, Any]:
+    """根据 mp.weixin.qq.com 首页重定向结果判定公众号/服务号登录态。"""
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    final_url = str(getattr(response, "url", "") or "")
+    location = ""
+    try:
+        location = str(response.headers.get("location") or "")
+    except Exception:
+        location = ""
+    target = final_url or location
+    base: Dict[str, Any] = {
+        "platform": "wechat_mp",
+        "elapsed_ms": elapsed_ms,
+        "http_status": status_code,
+        "source": "http",
+    }
+    if status_code >= 400:
+        return {**base, "status": "error", "ok": False, "error": f"HTTP {status_code}"}
+    parsed = urlparse(target)
+    if parsed.hostname == "mp.weixin.qq.com" and parsed.path == "/cgi-bin/home" and "token=" in (parsed.query or ""):
+        return {**base, "status": "valid", "ok": True, "user_id": None, "name": None, "avatar": None}
+    return {**base, "status": "expired", "ok": False, "user_id": None, "name": None, "avatar": None, "note": "login required"}
 
 
 def _build_storage_state(cookie_data: Any, platform: str, domain_filter: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -600,6 +765,8 @@ class FastCookieValidator:
         url = conf.get("url")
         params = conf.get("params")
         json_body = conf.get("json")
+        # 平台可在 FAST_CHECKS 里覆盖请求超时（如微博 10s）。
+        request_timeout = float(conf.get("timeout") or timeout)
         note: Optional[str] = None
         source = "http"
 
@@ -624,7 +791,7 @@ class FastCookieValidator:
 
         start = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=request_timeout, follow_redirects=True) as client:
                 resp = await _send(client, headers)
                 text_preview = _preview(resp)
 
@@ -654,9 +821,18 @@ class FastCookieValidator:
                             note = "douyin_signed"
                             source = "http_signed"
         except httpx.HTTPError as exc:
+            if platform_name == "weibo":
+                # 微博：网络异常返回 error（不得误判为 expired）。
+                return {"status": "error", "error": str(exc)}
             return {"status": "network_error", "error": str(exc)}
 
         elapsed_ms = int((time.monotonic() - start) * 1000)
+
+        # 微博有独立的三态判定（valid / expired / error）。
+        if platform_name == "weibo":
+            return _weibo_validation_result(resp, elapsed_ms, include_raw=include_raw)
+        if platform_name == "wechat_mp":
+            return _wechat_mp_validation_result(resp, elapsed_ms)
 
         def _wrap_fallback_result(result: Dict[str, Any]) -> Dict[str, Any]:
             status = result.get("status") or "error"

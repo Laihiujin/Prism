@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+# shellcheck disable=SC1091
+source /app/deploy/docker/seed-runtime.sh
+export PRISM_HERMES_SOURCE="${PRISM_HERMES_SOURCE:-/opt/hermes-agent}"
+export PRISM_HERMES_PYTHON="${PRISM_HERMES_PYTHON:-/opt/hermes-venv/bin/python}"
+export HERMES_WEBUI_HOST="${HERMES_WEBUI_HOST:-0.0.0.0}"
+export HERMES_WEBUI_PORT="${HERMES_WEBUI_PORT:-9131}"
+export HERMES_WEBUI_AGENT_DIR="${HERMES_WEBUI_AGENT_DIR:-$PRISM_HERMES_SOURCE}"
+export HERMES_WEBUI_STATE_DIR="${HERMES_WEBUI_STATE_DIR:-$PRISM_HERMES_HOME/webui}"
+export HERMES_WEBUI_PYTHON="$PRISM_HERMES_PYTHON"
+export HERMES_WEBUI_DEFAULT_WORKSPACE="${HERMES_WEBUI_DEFAULT_WORKSPACE:-/app}"
+mkdir -p "$HERMES_WEBUI_STATE_DIR"
+unset PYTHONPATH
+exec "$PRISM_HERMES_PYTHON" /opt/hermes-webui/server.py

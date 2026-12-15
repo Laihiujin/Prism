@@ -1,10 +1,15 @@
 """
 Douyin Platform Adapter - 抖音平台适配器
 
-Playwright扫码实现
-复制自: prism_backend/fastapi_app/api/v1/auth/services.py::DouyinLoginService
+Playwright扫码实现。
+✅ 这是抖音扫码登录的**生产实现**（worker.py 的 PLATFORM_ADAPTERS 指向本文件）。
+
+历史来源: fastapi_app/api/v1/auth/services.py::DouyinLoginService
+  —— 那份旧实现已标注为死代码，不参与任何实际链路，请勿再去修改它。
 """
 import asyncio
+import os
+import time
 import uuid
 from typing import Dict, Any
 
@@ -41,17 +46,31 @@ class DouyinAdapter(PlatformAdapter):
             # QR login must start from a clean ephemeral browser state.
             # Reusing an existing account's fingerprint/profile can break page load
             # before the QR even renders (reproduced as ERR_NAME_NOT_RESOLVED).
+            # 沿用 Patchright / create_context_with_policy 默认启动参数，不额外追加多余 flag。
             browser, context, _, _ = await create_context_with_policy(
                 playwright,
                 platform=self.platform_name,
                 account_id=None,
                 headless=self.headless,
+                launch_kwargs={"args": ["--disable-translate"]},
                 force_ephemeral=True,
                 disable_proxy=True,
                 base_context_opts={"viewport": {"width": 1280, "height": 800}},
-                launch_kwargs={"args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]},
+                engine_override="chromium",  # 登录二维码固定 chromium（发布/创作者中心走平台偏好）
             )
             page = await context.new_page()
+
+            # 诊断：二维码区域依赖页面 JS 拉取二维码图，网络/JS 失败时页面只剩「扫一扫」示意图。
+            page.on(
+                "requestfailed",
+                lambda r: logger.warning(f"[Douyin] request failed: {r.url[:110]} {r.failure}"),
+            )
+            page.on(
+                "console",
+                lambda m: logger.warning(f"[Douyin] console {m.type}: {m.text[:160]}")
+                if m.type == "error"
+                else None,
+            )
 
             # ✅ 使用 SessionManager 存储会话（内存 + Redis）
             douyin_session_manager.create_session(session_id, {
@@ -81,26 +100,77 @@ class DouyinAdapter(PlatformAdapter):
             # 等待二维码加载
             await asyncio.sleep(2)
 
-            # 尝试多个选择器提取二维码
-            qr_xpath = "//div[@id='animate_qrcode_container']//img[contains(@class,'qrcode_img')]"
-            try:
-                h = await page.wait_for_selector(f"xpath={qr_xpath}", timeout=15000)
-                if h:
-                    src = await h.get_attribute("src")
-                    if src:
-                        logger.info(f"[Douyin] QR code extracted: session={session_id[:8]}")
-                        return QRCodeData(
-                            session_id=session_id,
-                            qr_url="https://creator.douyin.com/",
-                            qr_image=src,
-                            expires_in=300
-                        )
-            except Exception as e:
-                logger.warning(f"[Douyin] XPath selector failed: {e}")
+            # 2026-11 实测（creator.douyin.com 无头 chromium）：真正的码是
+            # img[alt="二维码"]（512x512, data:image/png），而
+            # #animate_qrcode_container 里只有「扫一扫」示意图。
+            # 旧实现只在该容器里轮询并死等 90 秒，必然失败
+            # （日志表现：40~77 秒后 "No QR code found for Douyin"）。
+            # 改为宽匹配 + 尺寸/属性判定，命中即返回，不再空等。
+            t_wait = time.monotonic()
+            extracted = None
+            _tick = 0
+            qr_eval_js = r'''() => {
+              const ok = (src) => src && (src.startsWith('data:image') || src.startsWith('http'));
+              // 1) 最可靠：alt/aria-label 明确写二维码
+              for (const img of document.querySelectorAll('img')) {
+                const alt = img.getAttribute('aria-label') || img.getAttribute('alt') || '';
+                const src = img.getAttribute('src') || '';
+                if (/二维码|qrcode|qr\s*code/i.test(alt) && ok(src)) return src;
+              }
+              // 2) 登录区内接近正方形的较大图（二维码通常 >=150px）
+              const scope = document.querySelector(
+                '#douyin_login_comp_scan_code, #douyin_login_comp_scan_code_container, ' +
+                '#animate_qrcode_container, #douyin-login-new-id'
+              ) || document.body;
+              const cands = [];
+              for (const img of scope.querySelectorAll('img')) {
+                const src = img.getAttribute('src') || '';
+                if (!ok(src)) continue;
+                const w = img.naturalWidth || img.width || 0;
+                const h = img.naturalHeight || img.height || 0;
+                if (w >= 150 && h >= 150 && Math.abs(w - h) <= w * 0.25) {
+                  cands.push({src, area: w * h});
+                }
+              }
+              if (cands.length) {
+                cands.sort((a, b) => b.area - a.area);
+                return cands[0].src;
+              }
+              return '';
+            }'''
+            while time.monotonic() - t_wait < 15:
+                _tick += 1
+                for frame in page.frames:
+                    try:
+                        extracted = await frame.evaluate(qr_eval_js)
+                    except Exception:
+                        continue
+                    if extracted:
+                        break
+                if extracted:
+                    break
+                if _tick % 5 == 0:
+                    logger.info(
+                        f"[Douyin] poll#{_tick} elapsed={time.monotonic() - t_wait:.1f}s "
+                        f"url={page.url}"
+                    )
+                await asyncio.sleep(0.5)
+            if extracted:
+                logger.info(
+                    f"[Douyin] QR code extracted: session={session_id[:8]} "
+                    f"after {time.monotonic() - t_wait:.1f}s"
+                )
+                return QRCodeData(
+                    session_id=session_id,
+                    qr_url="https://creator.douyin.com/",
+                    qr_image=extracted,
+                    expires_in=300
+                )
 
-            # 当前创作者中心把二维码标识在 aria-label 上；这是实时 DOM
-            # 检查确认的属性，不再退回整页截图（整页截图不能供 App 扫码）。
+            # 兜底：旧版/其它入口的二维码标识
             selectors = [
+                "#douyin_login_comp_scan_code_qrcode img",
+                "#douyin_login_comp_scan_code_qrcode",
                 'img[aria-label="二维码"]',
                 "img.qrcode_img-NPVTJs",
                 "div.qrcode-vz0gH7 img",
@@ -108,22 +178,48 @@ class DouyinAdapter(PlatformAdapter):
                 "img[src*='qrcode']",
                 ".qrcode img",
             ]
-
             for sel in selectors:
                 try:
                     h = await page.query_selector(sel)
                     if h:
-                        src = await h.get_attribute("src")
-                        if src:
-                            logger.info(f"[Douyin] QR code extracted: session={session_id[:8]}")
+                        src_attr = await h.get_attribute("src")
+                        if src_attr:
+                            logger.info(f"[Douyin] QR code extracted(legacy): session={session_id[:8]}")
                             return QRCodeData(
                                 session_id=session_id,
                                 qr_url="https://creator.douyin.com/",
-                                qr_image=src,
+                                qr_image=src_attr,
                                 expires_in=300
                             )
                 except Exception:
                     continue
+
+            # 若页面仍正常停留在抖音登录页（例如字节 RMC NoCaptcha 加载延迟/等待出码），
+            # 保留浏览器会话不直接销毁报 500：后续前端定时复读 /qrcode/image 会自动取码，
+            # 避免反复冷启动空白窗口加重频控，也保留远程查看能力。
+            if not page.is_closed() and "creator.douyin.com" in (page.url or ""):
+                diag = {}
+                try:
+                    diag = await page.evaluate(
+                        """() => ({
+                            has_loading_svg: !!document.querySelector('#douyin_login_comp_scan_code_qrcode svg'),
+                            has_nocaptcha_frame: Array.from(document.querySelectorAll('iframe')).some(
+                                f => (f.src || '').includes('rc-verifycenter')
+                            ),
+                        })"""
+                    )
+                except Exception:
+                    pass
+                logger.warning(
+                    f"[Douyin] QR delayed after {time.monotonic() - t_wait:.1f}s; keeping session={session_id[:8]} "
+                    f"alive for automatic QR polling (diag={diag})"
+                )
+                return QRCodeData(
+                    session_id=session_id,
+                    qr_url=page.url or "https://creator.douyin.com/",
+                    qr_image="",
+                    expires_in=300,
+                )
 
             raise Exception("No QR code found for Douyin")
 
@@ -191,9 +287,15 @@ class DouyinAdapter(PlatformAdapter):
                 if not session.get("login_scan_reported"):
                     session["login_scan_reported"] = True
                     return LoginResult(status=LoginStatus.SCANNED, message="已扫码，正在同步账号")
+                from utils.douyin_login_identity import poll_douyin_web_identity_sync, has_douyin_web_identity
+                if not await poll_douyin_web_identity_sync(session):
+                    return LoginResult(status=LoginStatus.SCANNED, message="已登录，正在保存 HTTP 采集所需登录态")
+                cookies_list = await context.cookies()
+                cookies_dict = {c["name"]: c["value"] for c in cookies_list}
                 user_info = await self._extract_user_info(page, cookies_list)
                 try:
                     full_state = await context.storage_state(indexed_db=True)
+                    full_state["douyin_http_identity"] = {"ready": has_douyin_web_identity(cookies_list)}
                 except Exception as e:
                     logger.error(f"[Douyin] storage_state failed: {e}")
                     full_state = None

@@ -1,5 +1,4 @@
 from pathlib import Path
-import glob
 import os
 import sys
 from dotenv import load_dotenv, dotenv_values
@@ -108,34 +107,15 @@ def _repair_playwright_browsers_path() -> None:
 _repair_playwright_browsers_path()
 
 def _find_preferred_local_chrome() -> str | None:
-    # 适配用户电脑端：优先使用系统已安装的 Chrome，其次才使用项目内置浏览器。
-    for pattern in (
-        # macOS 系统 Chrome
-        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        Path.home() / "Applications" / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome",
-        # Windows 系统 Chrome
-        Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
-        Path("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"),
-        Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "Application" / "chrome.exe",
-        # Linux 系统 Chrome / Chromium
-        Path("/usr/bin/google-chrome"),
-        Path("/usr/bin/google-chrome-stable"),
-        Path("/usr/bin/chromium"),
-        Path("/usr/bin/chromium-browser"),
-        Path("/snap/bin/chromium"),
-        # 项目内置浏览器（最后兜底）
-        APP_ROOT / "browsers" / "chromium" / "hibbiki-*" / "Chrome-bin" / "chrome.exe",
-        APP_ROOT / "browsers" / "chromium" / "chromium-*" / "chrome-win64" / "chrome.exe",
-        APP_ROOT / "browsers" / "chromium" / "chromium-*" / "chrome-win" / "chrome.exe",
-        APP_ROOT / "browsers" / "chrome-for-testing" / "chrome-*" / "chrome-win64" / "chrome.exe",
-        # tools 组件目录（跨平台；patchright 布局）
-        APP_ROOT / "prism_backend" / "tools" / "browsers" / "chromium-*" / "chrome-mac" / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
-        APP_ROOT / "prism_backend" / "tools" / "browsers" / "chromium-*" / "chrome-win64" / "chrome.exe",
-        APP_ROOT / "prism_backend" / "tools" / "browsers" / "chromium-*" / "chrome-linux" / "chrome",
-    ):
-        matches = sorted(glob.glob(str(pattern)))
-        if matches:
-            return str(Path(matches[-1]).resolve())
+    """只返回项目内嵌 Chromium 组件；本机系统浏览器已禁用。"""
+    try:
+        from tools import project_browsers
+
+        entry = project_browsers.default_executable("chromium")
+        if entry:
+            return str(entry["executablePath"])
+    except Exception:
+        pass
     return None
 
 
@@ -164,13 +144,18 @@ if _local_chrome_raw:
     else:
         LOCAL_CHROME_PATH = str(_chrome_path.resolve())
     _preferred_chrome = _find_preferred_local_chrome()
-    if _preferred_chrome:
-        # 优先使用系统已安装的 Chrome：配置的路径已不存在（如被卸载的
-        # Chrome for Testing）或仍是旧的 bundled 内置浏览器时，回退到系统 Chrome。
-        if not Path(LOCAL_CHROME_PATH).exists() or _is_legacy_bundled_chrome(LOCAL_CHROME_PATH):
-            LOCAL_CHROME_PATH = _preferred_chrome
+    _configured_ok = False
+    try:
+        from tools import project_browsers as _pb
+
+        _configured_ok = _pb.is_project_executable(LOCAL_CHROME_PATH)
+    except Exception:
+        _configured_ok = Path(LOCAL_CHROME_PATH).is_file() if LOCAL_CHROME_PATH else False
+    if not _configured_ok:
+        # 配置指向系统浏览器 / 已失效 / 旧的 Chrome for Testing → 只允许项目内组件
+        LOCAL_CHROME_PATH = _preferred_chrome or ""
 else:
-    LOCAL_CHROME_PATH = _find_preferred_local_chrome()
+    LOCAL_CHROME_PATH = _find_preferred_local_chrome() or ""
 
 # Chrome Headless Shell 路径 (用于 Playwright 模式)
 _local_chrome_headless_shell_raw = os.getenv("LOCAL_CHROME_HEADLESS_SHELL_PATH")
@@ -181,14 +166,13 @@ if _local_chrome_headless_shell_raw:
     else:
         LOCAL_CHROME_HEADLESS_SHELL_PATH = str(_chrome_headless_shell_path.resolve())
 else:
+    # Chrome for Testing 的 headless shell 已禁用，不再从仓库里自动挑一份。
     LOCAL_CHROME_HEADLESS_SHELL_PATH = None
-    for pattern in (
-        APP_ROOT / "browsers" / "chromium_headless_shell-*" / "chrome-headless-shell-win64" / "chrome-headless-shell.exe",
-    ):
-        matches = sorted(glob.glob(str(pattern)))
-        if matches:
-            LOCAL_CHROME_HEADLESS_SHELL_PATH = str(Path(matches[-1]).resolve())
-            break
+
+if LOCAL_CHROME_HEADLESS_SHELL_PATH:
+    _shell = str(LOCAL_CHROME_HEADLESS_SHELL_PATH).replace("/", "\\").lower()
+    if "chrome-for-testing" in _shell or "chromium_headless_shell" in _shell or "\\chromium-" in _shell:
+        LOCAL_CHROME_HEADLESS_SHELL_PATH = None
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)

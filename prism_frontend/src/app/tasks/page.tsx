@@ -419,7 +419,7 @@ export default function TasksPage() {
     {
       accessorKey: "title",
       header: "标题",
-      size: 340,
+      size: 240,
       cell: ({ row }) => (
         <div className="min-w-0 max-w-[340px]">
           <div className="truncate font-medium" title={row.original.title}>{row.original.title}</div>
@@ -436,7 +436,7 @@ export default function TasksPage() {
     {
       accessorKey: "account",
       header: "账号",
-      size: 180,
+      size: 140,
       cell: ({ row }) => (
         <div className="min-w-0 max-w-[180px]">
           <div className="truncate" title={row.original.account}>{row.original.account}</div>
@@ -446,7 +446,7 @@ export default function TasksPage() {
     {
       accessorKey: "material",
       header: "素材",
-      size: 180,
+      size: 140,
       cell: ({ row }) => (
         <div className="min-w-0 max-w-[180px]">
           <div className="truncate" title={row.original.material}>{row.original.material}</div>
@@ -456,7 +456,7 @@ export default function TasksPage() {
     {
       id: "time",
       header: "执行时间 / 跟踪",
-      size: 260,
+      size: 140,
       cell: ({ row }) => <TaskExecutionTime task={row.original} />,
     },
     {
@@ -470,7 +470,7 @@ export default function TasksPage() {
     {
       id: "actions",
       header: () => <div className="text-right">操作</div>,
-      size: 200,
+      size: 120,
       cell: ({ row }) => (
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="outline" onClick={() => setDebugTask(row.original)}>调试</Button>
@@ -590,7 +590,7 @@ export default function TasksPage() {
     {
       accessorKey: "account",
       header: "账号",
-      size: 180,
+      size: 140,
       cell: ({ row }) => (
         <div className="min-w-0 max-w-[180px]">
           <div className="truncate">{row.original.account_name || row.original.account_id}</div>
@@ -600,7 +600,7 @@ export default function TasksPage() {
     {
       accessorKey: "material",
       header: "素材",
-      size: 180,
+      size: 140,
       cell: ({ row }) => (
         <div className="min-w-0 max-w-[180px]">
           <div className="truncate">{row.original.material_name || row.original.material_id || "-"}</div>
@@ -647,7 +647,7 @@ export default function TasksPage() {
   ]
 
   return (
-    <div className="mx-auto max-w-[1440px] space-y-5 px-4 py-4 md:px-6 md:py-5">
+    <div className="mx-auto w-full min-w-0 max-w-[1440px] space-y-5 px-4 py-4 md:px-6 md:py-5">
       <Dialog open={!!debugTask} onOpenChange={open => { if (!open) setDebugTask(null) }}>
         <DialogContent className="max-w-3xl border-zinc-700 bg-zinc-950">
           <DialogHeader><DialogTitle>任务调试详情</DialogTitle><DialogDescription>任务 ID：{debugTask?.id}</DialogDescription></DialogHeader>
@@ -861,6 +861,8 @@ export default function TasksPage() {
               ) : (
                 <>
                   <DataTable
+                    fitColumns
+                    stickyEndColumn="actions"
                     columns={autoColumns}
                     data={filteredTasks}
                     pageSize={10}
@@ -895,6 +897,8 @@ export default function TasksPage() {
                 </div>
               ) : (
                 <DataTable
+                    fitColumns
+                    stickyEndColumn="actions"
                   columns={manualColumns}
                   data={manualTasks}
                   pageSize={10}

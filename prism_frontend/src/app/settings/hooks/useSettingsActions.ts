@@ -16,6 +16,9 @@ interface LoadingState {
   clearBrowser: boolean
   clearCache: boolean
   clearVideoData: boolean
+  clearAnalyticsData: boolean
+  clearOfficialData: boolean
+  clearSentimentData: boolean
   runSelfCheck: boolean
   forceKill: boolean
   exportLogs: boolean
@@ -116,7 +119,7 @@ interface AppInfo {
 }
 
 export type PlatformBrowserKey = "douyin" | "kuaishou" | "xiaohongshu" | "channels" | "bilibili"
-export type PlatformBrowserChoice = "auto" | "chromium" | "firefox"
+export type PlatformBrowserChoice = "auto" | "chromium" | "firefox" | `browser:${string}`
 export type PlatformProxyKey = "douyin" | "kuaishou" | "xiaohongshu" | "channels" | "bilibili"
 export type PlatformProxyChoice = "direct" | "inherit"
 
@@ -153,6 +156,9 @@ export function useSettingsActions() {
     clearBrowser: false,
     clearCache: false,
     clearVideoData: false,
+    clearAnalyticsData: false,
+    clearOfficialData: false,
+    clearSentimentData: false,
     runSelfCheck: false,
     forceKill: false,
     exportLogs: false,
@@ -531,7 +537,24 @@ export function useSettingsActions() {
 
   const setBrowserBackendDefault = async (browserBackendDefault: "patchright" | "persona") => {
     await handleAction("setAutomationRuntime", async () => {
-      if (!isElectron) throw new Error("默认浏览器后端切换仅桌面版可用")
+      if (!isElectron) {
+        // 网页版没有 Electron 设置通道，走后端落盘（优先级高于进程环境变量）。
+        const response = await fetch(`${apiBase}/api/v1/system/browser-runtime/backend-default`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ backend: browserBackendDefault }),
+        })
+        const result = await response.json().catch(() => ({}))
+        if (!response.ok || result.success === false) {
+          throw new Error(result.detail || "默认浏览器后端切换失败")
+        }
+        syncBrowserRuntimeInfo(result.browserRuntimeInfo)
+        updateAppInfo({
+          runtimeSettings: { ...appInfo?.runtimeSettings, browserBackendDefault },
+        } as any)
+        await refreshStatus({ silent: true })
+        return
+      }
       const electron = (window as any).electronAPI
       const result = await electron.settings.update({ browserBackendDefault })
       if (!result.success) throw new Error(result.error || "默认浏览器后端切换失败")
@@ -555,6 +578,14 @@ export function useSettingsActions() {
         return
       }
 
+      // 桌面端也先写后端的 platform-browser-preferences.json：后端启动浏览器以它为准
+      // （文件优先于桌面端注入的环境变量），否则桌面端选了组件、实际启动的仍是旧值。
+      const backendResponse = await fetch(`${apiBase}/api/v1/system/browser-runtime/platform-preferences`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [platform]: browser }),
+      })
+      const backendResult = await backendResponse.json()
+      if (!backendResponse.ok || !backendResult.success) throw new Error(backendResult.detail || "浏览器偏好保存失败")
+
       const currentPreferences = {
         ...DEFAULT_PLATFORM_BROWSER_PREFERENCES,
         ...(appInfo?.runtimeSettings?.platformBrowserPreferences ?? {}),
@@ -572,7 +603,14 @@ export function useSettingsActions() {
       }
 
       updateAppInfo({
-        runtimeSettings: result.settings,
+        // 桌面端设置只认 auto/chromium/firefox；具体组件以后端保存的结果为准
+        runtimeSettings: {
+          ...result.settings,
+          platformBrowserPreferences: {
+            ...(result.settings?.platformBrowserPreferences ?? {}),
+            ...(backendResult.preferences ?? {}),
+          },
+        },
         browserRuntimeInfo: result.browserRuntimeInfo,
       })
 
@@ -583,6 +621,34 @@ export function useSettingsActions() {
 
       await refreshStatus({ silent: true })
     }, "平台浏览器设置已更新，新会话生效")
+  }
+
+  const setCreatorCenterBrowserPreference = async (browser: PlatformBrowserChoice) => {
+    // 创作者中心浏览器是全局单一切换（默认 firefox），后端 resolve_for_creator_center 以
+    // platform-browser-preferences.json 的 creator_center 为准；只写后端，不与平台偏好混淆。
+    await handleAction("setPlatformBrowser", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/browser-runtime/platform-preferences`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ creator_center: browser }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.success) throw new Error(result.detail || "创作者中心浏览器偏好保存失败")
+      updateAppInfo({ runtimeSettings: { ...appInfo?.runtimeSettings, browserHeadless: appInfo?.runtimeSettings?.browserHeadless ?? true, platformBrowserPreferences: result.preferences } })
+      // 保存接口在组件真的变了时会关会话；这里再关一次，避免旧后端还没带上这段逻辑。
+      const closedBySave = result.creatorCentersClosed
+      if (closedBySave && closedBySave.success === false) {
+        const closeResponse = await fetch(`${apiBase}/api/v1/auth/sessions/close-creator-centers`, { method: "POST" })
+        const closeBody = await closeResponse.json().catch(() => ({}))
+        if (!closeResponse.ok || closeBody?.success === false) {
+          throw new Error("创作者中心浏览器已保存，但旧会话没有关闭。请手动关掉创作者中心窗口后再打开。")
+        }
+      } else if (closedBySave == null) {
+        const closeResponse = await fetch(`${apiBase}/api/v1/auth/sessions/close-creator-centers`, { method: "POST" })
+        const closeBody = await closeResponse.json().catch(() => ({}))
+        if (!closeResponse.ok || closeBody?.success === false) {
+          throw new Error("创作者中心浏览器已保存，但旧会话没有关闭。请手动关掉创作者中心窗口后再打开。")
+        }
+      }
+    }, "创作者中心浏览器已更新，旧会话已关闭，重新打开即生效")
   }
 
   const setPlatformProxyPreference = async (
@@ -886,6 +952,42 @@ export function useSettingsActions() {
     }, "视频数据已清理")
   }
 
+  const clearAnalyticsData = async () => {
+    await handleAction("clearAnalyticsData", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-analytics-data`, {
+        method: "POST",
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(data.detail || "全量清空数据中心数据失败")
+      }
+    }, "数据中心（视频与图文）数据已全量清空")
+  }
+
+  const clearOfficialData = async () => {
+    await handleAction("clearOfficialData", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-official-data`, {
+        method: "POST",
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(data.detail || "全量清空官方创作者中心数据失败")
+      }
+    }, "官方创作者中心数据已全量清空")
+  }
+
+  const clearSentimentData = async () => {
+    await handleAction("clearSentimentData", async () => {
+      const response = await fetch(`${apiBase}/api/v1/system/clear-sentiment-data`, {
+        method: "POST",
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(data.detail || "全量清空舆情数据失败")
+      }
+    }, "舆情数据已全量清空")
+  }
+
   const runSelfCheck = async () => {
     await handleAction("runSelfCheck", async () => {
       const response = await fetch(`${apiBase}/api/v1/system/self-check`, { method: "POST" })
@@ -954,6 +1056,7 @@ export function useSettingsActions() {
     setAutomationRuntime,
     setBrowserBackendDefault,
     setPlatformBrowserPreference,
+    setCreatorCenterBrowserPreference,
     setPlatformProxyPreference,
     installPatchright,
     uninstallPatchright,
@@ -973,6 +1076,9 @@ export function useSettingsActions() {
     clearBrowser,
     clearCache,
     clearVideoData,
+    clearAnalyticsData,
+    clearOfficialData,
+    clearSentimentData,
     runSelfCheck,
     forceKillProcesses,
     exportLogs,

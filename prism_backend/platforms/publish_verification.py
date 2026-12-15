@@ -23,17 +23,27 @@ def publishing_upload(method):
         try:
             return await method(self, *args, **kwargs)
         finally:
+            metadata = publishing.get()
             publishing.reset(token)
+            from myUtils.persona_publish_browser import close_publish_browsers
+            await close_publish_browsers(metadata)
     return wrapped
 
 
 async def code_input(page):
     for frame in page.frames:
-        candidates = frame.locator('input[autocomplete="one-time-code"], input[placeholder*="验证码"], input[placeholder*="verification code" i], input[placeholder*="security code" i]')
-        for index in range(await candidates.count()):
-            field = candidates.nth(index)
-            if await field.is_visible() and await field.is_enabled():
-                return field
+        try:
+            candidates = frame.locator('input[autocomplete="one-time-code"], input[placeholder*="验证码"], input[placeholder*="verification code" i], input[placeholder*="security code" i]')
+            for index in range(await candidates.count()):
+                field = candidates.nth(index)
+                if await field.is_visible() and await field.is_enabled():
+                    return field
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # 页面跳转中的 frame、浏览器驱动内部报错（如 patchright 的 '_client'）都不是验证码：
+            # 只跳过这一帧，下一轮再查；真出现验证码输入框时照常拦截。
+            logging.getLogger(__name__).debug("Skipped a frame while probing for a verification input: %s", type(error).__name__)
     return None
 
 
@@ -49,20 +59,48 @@ async def verify_page(page, metadata, trigger_selector=None):
         trigger = scope.get_by_text(re.compile(r'^(获取验证码|发送验证码|获取短信验证码|Send code)$', re.I))
         if trigger_selector:
             trigger = page.locator(trigger_selector)
-        for index in range(await trigger.count()):
-            button = trigger.nth(index)
-            if await button.is_visible() and await button.is_enabled():
-                await button.click(timeout=5000)
-                break
+        already_sent = False
+        if metadata.get("platform") == 3:
+            from app_new.platforms.douyin_sms import inspect_sms
+            _, sms_state = await inspect_sms(page)
+            already_sent = bool(sms_state and sms_state.get("stage") == "code")
+        dialog_text = ""
+        try:
+            dialog_text = await scope.inner_text(timeout=2000)
+        except Exception:
+            pass
+        # 短信已经发出时不要再点「获取验证码」，否则会再发一条，用户手里的码就作废了。
+        already_sent = already_sent or bool(re.search(r"已发送|\d+\s*(?:s|秒)", dialog_text))
+        if not already_sent:
+            for index in range(await trigger.count()):
+                button = trigger.nth(index)
+                if await button.is_visible() and await button.is_enabled():
+                    await button.click(timeout=5000)
+                    break
         length = await field.get_attribute("maxlength")
         length = int(length) if length and length.isdigit() and 4 <= int(length) <= 8 else 6
         request_id = str(uuid4())
         event = verification_manager.request_verification(request_id, metadata["platform"],
             "发布需要短信验证，请输入手机收到的验证码。", length,
-            task_id=metadata.get("task_id"), account=metadata.get("account"))
+            task_id=metadata.get("task_id"), account=metadata.get("account"),image_pending=True)
         request_id = event["id"]
         event["can_resend"] = bool(await trigger.count())
-        verification_manager.redis.set(verification_manager._key(request_id, "event"), json.dumps(event, ensure_ascii=False), ex=verification_manager.ttl)
+        # Screenshot only the bounded verification dialog/form, never the page.
+        # Mask inputs even when a previous failed code is still present.
+        image_scope = field.locator('xpath=ancestor::*[@role="dialog" or contains(@class,"modal")][1]')
+        if not await image_scope.count():image_scope=field.locator('xpath=ancestor::form[1]')
+        try:
+            if not await image_scope.count():raise ValueError('No bounded verification region')
+            data = await image_scope.screenshot(type='png',timeout=5000,animations='disabled',
+                                                mask=[image_scope.locator('input, textarea')],mask_color='#151515')
+            from platforms.verification_images import save_image,delete_image
+            event['image_ref']=await asyncio.to_thread(save_image,event,data)
+            event['image_status']='ready'
+        except Exception:
+            event['image_status']='unavailable'
+        if not await asyncio.to_thread(verification_manager.update_event,event):
+            if event.get('image_ref'):
+                await asyncio.to_thread(delete_image,event)
         async def resend():
             if metadata.get("platform") == 3:
                 from app_new.platforms.douyin_sms import perform_sms_action, inspect_sms
@@ -136,7 +174,7 @@ def attach_context(context, metadata=None):
         except Exception as error:
             page._prism_verification_error = type(error).__name__
             # No code, cookie, or platform DOM is logged.
-            logging.getLogger(__name__).warning("Publishing verification watcher ended")
+            logging.getLogger(__name__).warning("Publishing verification watcher ended: %s", type(error).__name__)
     def guard_waits(page):
         # Publishing confirmation waits must pause for the human reply instead
         # of letting a short URL/selector timeout close the verification browser.

@@ -2,7 +2,10 @@
 Bilibili Platform Adapter - B站平台适配器
 
 纯HTTP API实现,无需Playwright
-复制自: prism_backend/fastapi_app/api/v1/auth/services.py::BilibiliLoginService
+✅ 这是 B 站扫码登录的**生产实现**（worker.py 的 PLATFORM_ADAPTERS 指向本文件）。
+
+历史来源: fastapi_app/api/v1/auth/services.py::BilibiliLoginService
+  —— 那份旧实现已标注为死代码，不参与任何实际链路，请勿再去修改它。
 """
 import asyncio
 import base64

@@ -102,6 +102,25 @@ class LoginInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['focus'], box)
         self.assertNotIn('value', result['focus'])
 
+    async def test_viewport_keeps_frame_when_page_evaluation_times_out(self):
+        page = SimpleNamespace(
+            is_closed=lambda: False, viewport_size={'width': 800, 'height': 600},
+            evaluate=AsyncMock(side_effect=TimeoutError), screenshot=AsyncMock(return_value=b'fixture'),
+        )
+        now = asyncio.get_running_loop().time()
+        frame = await viewport_frame({'type': 'creator_center', 'page': page, 'created_at': now}, 'fixture')
+        self.assertEqual((frame['width'], frame['height'], frame['focus']), (800, 600, None))
+        self.assertTrue(frame['image'].startswith('data:image/jpeg;base64,'))
+
+    async def test_viewport_reports_capture_failure_without_driver_details(self):
+        page = SimpleNamespace(is_closed=lambda: False, screenshot=AsyncMock(side_effect=TimeoutError('internal diagnostic')))
+        now = asyncio.get_running_loop().time()
+        with self.assertRaises(HTTPException) as caught:
+            await viewport_frame({'type': 'creator_center', 'page': page, 'created_at': now}, 'fixture')
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertIn('页面截图', caught.exception.detail)
+        self.assertNotIn('internal diagnostic', caught.exception.detail)
+
     async def test_iframe_focus_geometry(self):
         from automation_worker.remote_login import focused_input
         outer = SimpleNamespace(scroll_into_view_if_needed=AsyncMock(), bounding_box=AsyncMock(return_value={'x': 50, 'y': 70}))

@@ -5,11 +5,13 @@ from utils.automation_provider import async_playwright
 from myUtils.automation_context_factory import create_context_with_policy
 
 
-async def collect_browser_posts(storage_state, sec_user_id):
+async def collect_browser_posts(storage_state, sec_user_id, account_id=None):
+    from .douyin_account_session import normalize_douyin_storage_state
+    storage_state = normalize_douyin_storage_state(storage_state)
     queue = asyncio.Queue()
     async with async_playwright() as pw:
         browser, context, _, _ = await create_context_with_policy(
-            pw, platform="douyin", account_id=None, headless=True,
+            pw, platform="douyin", account_id=account_id, headless=True,
             storage_state=storage_state, force_ephemeral=True, disable_proxy=True,
         )
         try:
@@ -44,11 +46,13 @@ async def collect_browser_posts(storage_state, sec_user_id):
                 await browser.close()
 
 
-async def resolve_browser_self_sec_uid(storage_state, expected_user_id):
+async def resolve_browser_self_sec_uid(storage_state, expected_user_id, account_id=None):
     """Read the authenticated user's own profile, never a search-result user."""
+    from .douyin_account_session import normalize_douyin_storage_state
+    storage_state = normalize_douyin_storage_state(storage_state)
     async with async_playwright() as pw:
         browser, context, _, _ = await create_context_with_policy(
-            pw, platform="douyin", account_id=None, headless=True,
+            pw, platform="douyin", account_id=account_id, headless=True,
             storage_state=storage_state, force_ephemeral=True, disable_proxy=True,
         )
         try:

@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 
 from loguru import logger
 
+from .content_protection import ensure_soul_rule
+from .publishing_guard import ensure_publishing_guard
 from .hermes_config import (
     build_hermes_pythonpath,
     detect_git_bash_path,
@@ -24,6 +26,8 @@ from .hermes_config import (
     get_backend_root,
     get_hermes_dashboard_dist_path,
     get_hermes_home_path,
+    get_hermes_gateway_lock_path,
+    get_hermes_dependency_store_path,
     get_hermes_python_path,
     get_hermes_source_path,
     get_hermes_webui_path,
@@ -51,7 +55,6 @@ _dashboard_log_task: Optional[asyncio.Task[None]] = None
 _dashboard_backend: Optional[str] = None
 _webui_process: Optional[asyncio.subprocess.Process] = None
 _webui_log_task: Optional[asyncio.Task[None]] = None
-_project_tool_catalog_cache: Optional[List[Dict[str, Any]]] = None
 
 
 def _strip_ansi(text: str) -> str:
@@ -79,46 +82,14 @@ def _get_agent_api_base_url() -> str:
 
 
 def _collect_project_tool_catalog() -> List[Dict[str, Any]]:
-    global _project_tool_catalog_cache
-    if _project_tool_catalog_cache is not None:
-        return _project_tool_catalog_cache
-
-    from . import hermes_tools, hermes_tools_extended, hermes_tools_social_api, hermes_tools_proxy_gateway, tikhub_tools
-    from .tool_runtime import BaseTool
-
-    catalog: List[Dict[str, Any]] = []
-    seen: set[str] = set()
-
-    for module in (hermes_tools, hermes_tools_extended, hermes_tools_social_api, hermes_tools_proxy_gateway, tikhub_tools):
-        for value in vars(module).values():
-            if not inspect.isclass(value):
-                continue
-            if not issubclass(value, BaseTool) or value is BaseTool:
-                continue
-
-            tool_name = str(getattr(value, "name", "")).strip()
-            if not tool_name or tool_name in seen:
-                continue
-
-            parameters = getattr(value, "parameters", {}) or {}
-            properties = parameters.get("properties", {}) if isinstance(parameters, dict) else {}
-            catalog.append(
-                {
-                    "name": tool_name,
-                    "description": " ".join(str(getattr(value, "description", "")).split()),
-                    "parameters": list(properties.keys())[:8],
-                }
-            )
-            seen.add(tool_name)
-
-    from fastapi_app.services.tool_catalog import all_tools
-    for spec in all_tools():
-        if spec.name not in seen:
-            catalog.append({"name": spec.name, "description": spec.description, "parameters": list(spec.parameters.get("properties", {}))})
-            seen.add(spec.name)
-    catalog.sort(key=lambda item: item["name"])
-    _project_tool_catalog_cache = catalog
-    return catalog
+    # Same fresh inventory as MCP/CLI/API. Do not keep a permanent prompt cache:
+    # new registered features must be visible to the next embedded-agent turn.
+    from .mcp_server import _refresh_tools
+    tools = _refresh_tools()
+    return [{"name": name,
+             "description": tool["description"],
+             "parameters": list(tool["inputSchema"].get("properties", {}))}
+            for name, tool in sorted(tools.items())]
 
 
 def _build_project_capabilities_block() -> str:
@@ -172,12 +143,23 @@ def _ensure_runtime_home(config: Optional[Dict[str, Any]] = None) -> Path:
 
     # Keep the preloaded project-layout skill in sync with its docs/ source.
     sync_prism_project_skill()
+    # 账号素材保护铁律：即使 SOUL 被重建/改写，每次运行都补回这条死命令。
+    ensure_soul_rule(home_path / "SOUL.md")
+    # 发布规则同样进入身份槽；SOUL 被重建后也会自动恢复。
+    ensure_publishing_guard(home_path / "SOUL.md")
 
     config_yaml_path = home_path / "config.yaml"
     if config and config.get("llm"):
         sync_agent_config_to_runtime(config)
     elif not config_yaml_path.exists():
         config_yaml_path.write_text("{}\n", encoding="utf-8")
+
+    # The embedded CLI owns a local execution gateway, not inherited messaging
+    # adapters. Dedicated Feishu uses its separate home via prepare_gateway().
+    # Old enabled DingTalk/Webhook entries otherwise trigger PM installs and
+    # block every CLI query before the model is ever reached.
+    from .hermes_config import isolate_embedded_messaging
+    isolate_embedded_messaging(home_path)
 
     env_path = home_path / ".env"
     if not env_path.exists():
@@ -199,6 +181,11 @@ def _build_hermes_pythonpath() -> str:
 def _build_process_env(home_path: Path) -> Dict[str, str]:
     env = dict(os.environ)
     env["HERMES_HOME"] = str(home_path)
+    env["HERMES_RUNTIME_DIR"] = str(get_hermes_dependency_store_path())
+    env.pop("HERMES_INSTALL_ROOT", None)
+    env["HERMES_GATEWAY_LOCK_DIR"] = str(get_hermes_gateway_lock_path())
+    env["PRISM_HERMES_SOURCE"] = str(get_hermes_source_path())
+    env["PRISM_HERMES_PYTHON"] = str(get_hermes_python_path())
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONPATH"] = _build_hermes_pythonpath()
@@ -261,6 +248,15 @@ def _seed_webui_preferences(state_dir: Path) -> None:
 
 
 def _dashboard_url(port: int) -> str:
+    dashboard_port = _get_runtime_port("PRISM_HERMES_DASHBOARD_PORT", 9119)
+    webui_port = _get_runtime_port("PRISM_HERMES_WEBUI_PORT", 8788)
+    key = "PRISM_HERMES_DASHBOARD_PUBLIC_URL" if port == dashboard_port else "PRISM_HERMES_WEBUI_PUBLIC_URL" if port == webui_port else None
+    configured = str(os.getenv(key, "") if key else "").strip()
+    if configured:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(configured)
+        if parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username and not parsed.password:
+            return configured.rstrip("/")
     public_host = str(os.getenv("PRISM_HERMES_PUBLIC_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     return f"http://{public_host}:{port}"
 
@@ -284,12 +280,31 @@ def _get_runtime_port(env_key: str, fallback: int) -> int:
 def _is_local_port_open(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.25)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+        if port == _get_runtime_port("PRISM_HERMES_DASHBOARD_PORT", 9119):
+            host = os.getenv("PRISM_HERMES_DASHBOARD_INTERNAL_HOST", "127.0.0.1")
+        elif port == _get_runtime_port("PRISM_HERMES_WEBUI_PORT", 8788):
+            host = os.getenv("PRISM_HERMES_WEBUI_INTERNAL_HOST", "127.0.0.1")
+        else:
+            host = "127.0.0.1"
+        try:
+            return sock.connect_ex((host, port)) == 0
+        except OSError:
+            return False
 
 
 def _is_pid_alive(pid: Optional[int]) -> bool:
+    # `os.kill(pid, 0)` is NOT a liveness probe on Windows: it maps to
+    # TerminateProcess and fails with WinError 87 for detached/different-session
+    # processes, so a healthy Hermes gateway was reported as "not running".
+    # psutil probes the kernel object without side effects; os.kill stays as a
+    # POSIX/fallback path.
     if not isinstance(pid, int) or pid <= 0:
         return False
+    try:
+        import psutil
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        pass
     try:
         os.kill(pid, 0)
         return True
@@ -334,7 +349,7 @@ class HermesAgentWrapper:
         self._initialized = False
 
     async def initialize(self) -> None:
-        _ensure_runtime_ready()
+        await asyncio.to_thread(_ensure_runtime_ready)
         self._initialized = True
         logger.info("Hermes CLI runtime is ready.")
 

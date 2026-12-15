@@ -14,7 +14,8 @@ import os
 import sqlite3
 import json
 import re
-from datetime import datetime
+import hashlib
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -40,19 +41,58 @@ except ImportError:
     def now_beijing_naive():
         return dt.now()
 
-from myUtils.analytics_db import ensure_analytics_schema, upsert_video_analytics_by_key
+from myUtils.analytics_db import (
+    ensure_analytics_schema,
+    upsert_video_analytics_by_key,
+    get_analytics_videos,
+    find_analytics_key_for_published,
+)
 from myUtils.functional_route_manager import functional_route_manager
 from myUtils.cookie_manager import cookie_manager
-from myUtils.tikhub_client import get_tikhub_client, TikHubClient
+from myUtils.tikhub_client import (
+    get_tikhub_client,
+    TikHubClient,
+    TIKHUB_NOT_CONFIGURED_MESSAGE,
+    CHANNELS_FINDER_RE,
+)
+
+# 视频号 sph… → finder username 的进程内缓存：每次解析都要 0.01$，同一账号只解析一次。
+_CHANNELS_USERNAME_CACHE: Dict[str, str] = {}
 
 WAIT_TIMEOUT = int(os.getenv("COLLECT_WAIT_MS", "45000"))
 HEADLESS = PLAYWRIGHT_HEADLESS
-TIKHUB_MAX_PAGES = int(os.getenv("TIKHUB_MAX_PAGES", "5"))
+# TikHub 翻页上限：默认不限页（None = 抓到没有下一页为止）。想省钱可用环境变量收紧。
+TIKHUB_MAX_PAGES: Optional[int] = (
+    int(os.environ["TIKHUB_MAX_PAGES"]) if (os.getenv("TIKHUB_MAX_PAGES") or "").strip().isdigit() else None
+)
+
+# 增量窗口：首次全量之后只补最近 180 天（半年）。
+INCREMENTAL_DAYS = int(os.getenv("PRISM_INCREMENTAL_DAYS", "180"))
+
+
+def INCREMENTAL_CUTOFF_TS() -> int:
+    """增量窗口起点的时间戳（默认近半年）。"""
+    return int((datetime.now() - timedelta(days=INCREMENTAL_DAYS)).timestamp())
 DEFAULT_UA = os.getenv(
     "PLAYWRIGHT_UA",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36",
 )
+
+
+def _id_has_play_count(db_path: Path, platform: str, video_id: str, account_id: Optional[str]) -> bool:
+    """该行是否已经存了真实播放量（用来决定合并时保留哪个 ID 的行）。"""
+    try:
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT play_count FROM video_analytics "
+                "WHERE platform = ? AND video_id = ? AND IFNULL(account_id, '') = IFNULL(?, '') "
+                "ORDER BY last_updated DESC, id DESC LIMIT 1",
+                (platform.lower(), str(video_id), account_id),
+            ).fetchone()
+        return bool(row and row[0] is not None and int(row[0]) > 0)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class VideoDataCollector:
@@ -170,12 +210,27 @@ class VideoDataCollector:
         """
         近似对比与 ID 回收逻辑。
         对比维度：标题、预览图、发布时间、标签。
+
+        NOTE(2026-11-20): 本方法查询 `publish_tasks.video_id`，但该表从未有过
+        `video_id` 列（作品 ID 只存在 video_analytics 里；publish_tasks 的
+        external_user_id / external_account_id 是投放侧账号标识，不是作品 ID）。
+        因此这段匹配在当前 schema 下必然抛 `no such column: video_id`，属于死逻辑。
+        这里改成「先探测列是否存在，不存在就直接返回」，避免每次采集刷错误日志；
+        真正的回写语义需要业务方确认后另行实现，不在此处擅自猜测。
         """
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
-                
+
+                # 先确认列存在，避免必然失败的查询刷错误日志
+                columns = {row[1] for row in cursor.execute("PRAGMA table_info(publish_tasks)")}
+                if "video_id" not in columns:
+                    logger.debug(
+                        "[Collector] publish_tasks 无 video_id 列，跳过 ID 回写（已知 schema 差异）"
+                    )
+                    return
+
                 title = scraped_video.get("title", "").strip()
                 publish_time_str = scraped_video.get("publish_time", "")
                 video_id = scraped_video.get("video_id")
@@ -236,6 +291,14 @@ class VideoDataCollector:
             logger.warning(f"[Collector] Skipping video without valid ID: {video.get('title', 'NO_TITLE')[:40]}")
             return
 
+        unavailable_metrics = set(video.get("metrics_unavailable") or [])
+
+        def _metric_value(key: str):
+            """指标缺失与「0 播放」要区分：不可用指标写 NULL，已有平台不传该标记行为不变。"""
+            if key in unavailable_metrics:
+                return None
+            return video.get(key) or 0
+
         data_to_save = {
             "account_id": account_id,
             "platform": platform,
@@ -243,23 +306,54 @@ class VideoDataCollector:
             "title": video.get("title") or "",
             "thumbnail": video.get("cover_url") or "",
             "publish_date": video.get("publish_time") or "",
-            "play_count": video.get("play_count") or 0,
-            "like_count": video.get("like_count") or 0,
-            "comment_count": video.get("comment_count") or 0,
-            "share_count": video.get("share_count") or 0,
-            "collect_count": video.get("collect_count") or 0,
+            "play_count": _metric_value("play_count"),
+            "like_count": _metric_value("like_count"),
+            "comment_count": _metric_value("comment_count"),
+            "share_count": _metric_value("share_count"),
+            "collect_count": _metric_value("collect_count"),
             "collected_at": now_beijing_naive().isoformat(),
             "raw_data": video
         }
+        # 增量能力（微博/微信公众号/视频号行自带原文链接与时长）：仅当调用方显式提供时才写入，
+        # 不影响既有平台（它们不传 video_url/duration，行为与以前完全一致）。
+        if video.get("video_url"):
+            data_to_save["video_url"] = video["video_url"]
+        if video.get("duration"):
+            try:
+                data_to_save["duration"] = int(video["duration"])
+            except (TypeError, ValueError):
+                pass
 
         try:
+            # 同一作品可能被两条链路采到、ID 形式不同（视频号：TikHub 数字 ID vs
+            # 创作者后台 export/… ID）。用「同平台+同账号+同发布时间(+标题)」复用已有行，
+            # 否则同一条作品会被算两次，播放量看着翻倍。
+            canonical_id = data_to_save["video_id"]
+            try:
+                existing_id = find_analytics_key_for_published(
+                    DB_PATH,
+                    platform=platform,
+                    account_id=account_id,
+                    publish_date=data_to_save.get("publish_date"),
+                    title=data_to_save.get("title"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[Collector] 跨链路去重查询失败，按新行写入: {exc}")
+                existing_id = None
+            if existing_id and existing_id != canonical_id:
+                # 优先保留带播放量的那个 ID（创作者后台的 export/…），
+                # 避免把已有播放量覆盖成公开接口的 NULL。
+                incoming_has_play = data_to_save.get("play_count") is not None
+                existing_has_play = _id_has_play_count(DB_PATH, platform, existing_id, account_id)
+                if existing_has_play or not incoming_has_play:
+                    canonical_id = existing_id
             upsert_video_analytics_by_key(
                 DB_PATH,
                 platform=platform,
-                video_id=data_to_save["video_id"],
-                data=data_to_save
+                video_id=canonical_id,
+                data={**data_to_save, "video_id": canonical_id}
             )
-            logger.debug(f"[Collector] Saved {platform} video {data_to_save['video_id']}: {data_to_save['title'][:30] if data_to_save['title'] else 'NO_TITLE'}")
+            logger.debug(f"[Collector] Saved {platform} video {canonical_id}: {data_to_save['title'][:30] if data_to_save['title'] else 'NO_TITLE'}")
         except Exception as e:
             logger.error(f"[Collector] Error saving to DB: {e}")
             return
@@ -376,7 +470,8 @@ class VideoDataCollector:
         self,
         account: Dict[str, Any],
         client: TikHubClient,
-        max_pages: int,
+        max_pages: Optional[int],
+        since_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         user_id = (account.get("user_id") or "").strip()
         if not user_id:
@@ -384,7 +479,7 @@ class VideoDataCollector:
         if user_id.isdigit():
             return {"success": False, "error": "TikHub requires Kuaishou eid (non-numeric). Update account.user_id"}
 
-        videos, pages = await client.collect_kuaishou_posts(user_id=user_id, max_pages=max_pages)
+        videos, pages = await client.collect_kuaishou_posts(user_id=user_id, max_pages=max_pages, since_ts=since_ts)
         saved_count = 0
         for video in videos:
             if video.get("video_id"):
@@ -403,13 +498,14 @@ class VideoDataCollector:
         self,
         account: Dict[str, Any],
         client: TikHubClient,
-        max_pages: int,
+        max_pages: Optional[int],
+        since_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         user_id = (account.get("user_id") or "").strip()
         if not user_id:
             return {"success": False, "error": "TikHub requires Xiaohongshu user_id in account.user_id"}
 
-        videos, pages = await client.collect_xiaohongshu_notes(user_id=user_id, max_pages=max_pages)
+        videos, pages = await client.collect_xiaohongshu_notes(user_id=user_id, max_pages=max_pages, since_ts=since_ts)
         saved_count = 0
         for video in videos:
             if video.get("video_id"):
@@ -428,38 +524,546 @@ class VideoDataCollector:
         self,
         account: Dict[str, Any],
         client: TikHubClient,
-        max_pages: int,
+        max_pages: Optional[int],
+        since_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
-        username = (account.get("user_id") or account.get("name") or "").strip()
-        if not username:
-            return {"success": False, "error": "TikHub requires WeChat Channels username in account.user_id"}
+        """视频号作品回收（TikHub WeChat-Channels V2）。
 
-        videos, pages = await client.collect_channels_home(username=username, max_pages=max_pages)
+        max_pages: `None` = 全量抓到底（单页固定 15 条、每页 0.01$）。
+
+        账号表里的 `user_id` 是对外可见的 `sph…` 短号，而 TikHub 的
+        fetch_user_videos 只吃 finder username（`v2_…@finder`）。直接把短号
+        发过去会被 Pydantic 校验拦成 422，所以这里先解析一次：
+        - 已经是 `v2_…@finder` → 直接用，不发额外请求、不扣费；
+        - `sph…` 短号 → fetch_channel_id_to_username（0.01$/次），并用
+          channel_info 的 Channels ID 核对，防止解析到别人账号；
+        - 解析不出来 → 明确中文失败，不静默返回 0 条。
+        """
+        raw_value = (account.get("user_id") or account.get("name") or "").strip()
+        if not raw_value:
+            return {"success": False, "error": "视频号账号缺少 user_id（视频号 ID 或 finder username）"}
+
+        cached = (account.get("tikhub_username") or "").strip()
+        username = cached if cached and CHANNELS_FINDER_RE.match(cached) else None
+        if not username:
+            cached = _CHANNELS_USERNAME_CACHE.get(account["account_id"]) or _CHANNELS_USERNAME_CACHE.get(raw_value)
+            if cached and CHANNELS_FINDER_RE.match(cached):
+                username = cached
+
+        if not username:
+            if CHANNELS_FINDER_RE.match(raw_value):
+                username = raw_value
+            else:
+                try:
+                    username = await client.resolve_channels_username(raw_value)
+                except Exception as exc:  # noqa: BLE001
+                    return {
+                        "success": False,
+                        "source": "tikhub",
+                        "error": f"视频号 ID 解析失败（{raw_value}）：{exc}",
+                    }
+                if not username:
+                    return {
+                        "success": False,
+                        "source": "tikhub",
+                        "error": (
+                            f"视频号 ID 解析失败：{raw_value} 未解析出 finder username，"
+                            "请确认账号 user_id 是视频号 ID（sph…）或 v2_…@finder"
+                        ),
+                    }
+                # 解析接口对不存在的短号会模糊搜索到别的账号，必须核对，否则会把
+                # 他人作品写进本账号。核对不出（没有 Channels ID 字段）时放行并告警。
+                try:
+                    matched = await client.verify_channels_username(username, raw_value)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[Channels] 解析结果核对失败，按未确认处理: {exc}")
+                    matched = None
+                if matched is False:
+                    return {
+                        "success": False,
+                        "source": "tikhub",
+                        "username": username,
+                        "error": (
+                            f"视频号 ID 核对不通过：{raw_value} 被解析到另一个账号"
+                            f"（{username}），已中止采集，避免写入他人作品。"
+                            "请检查账号 user_id 是否正确"
+                        ),
+                    }
+                if matched is None:
+                    logger.warning(
+                        f"[Channels] 无法核对 {raw_value} → {username}（响应缺少 Channels ID），已放行"
+                    )
+                _CHANNELS_USERNAME_CACHE[account["account_id"]] = username
+                _CHANNELS_USERNAME_CACHE[raw_value] = username
+
+        saved_count = 0
+        saved_ids: set = set()
+
+        def _persist_page(batch: List[Dict[str, Any]]) -> None:
+            """边抓边落库：中途失败也不会整批丢失。"""
+            nonlocal saved_count
+            for video in batch:
+                vid = video.get("video_id")
+                if vid and vid not in saved_ids:
+                    # 公开接口不提供播放量（read_count 恒为 0，访问者视图没有该数据）。
+                    # 标为不可用 → 落库写 NULL，而不是写成 0 冒充「零播放」。
+                    video.setdefault("metrics_unavailable", ["play_count"])
+                    if "play_count" not in video["metrics_unavailable"]:
+                        video["metrics_unavailable"].append("play_count")
+                    self.save_video_data(account["account_id"], "channels", video)
+                    saved_ids.add(vid)
+                    saved_count += 1
+
+        videos, pages = await client.collect_channels_home(
+            username=username, max_pages=max_pages, on_page=_persist_page, since_ts=since_ts
+        )
+        # 兜底：on_page 未覆盖到的条目（或实现未回调）也要落库，避免静默丢数据
+        _persist_page(videos)
+
+        # 请求成功即视为采集成功（count=0 表示账号暂无作品，与 tiktok/youtube 一致）
+        return {
+            "success": True,
+            "count": saved_count,
+            "videos": videos,
+            "pages": pages,
+            "username": username,
+            "source": "tikhub",
+        }
+
+    async def collect_weibo_data_tikhub(
+        self,
+        account: Dict[str, Any],
+        client: TikHubClient,
+        max_pages: Optional[int],
+        since_ts: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """微博账号数据回收（TikHub Weibo Web V2）。需要 account.user_id（数字 uid）。"""
+        uid = str(account.get("user_id") or "").strip().lstrip("@")
+        if not uid:
+            return {
+                "success": False,
+                "error": "微博账号缺少 uid（user_id），请在账号编辑中填写微博数字 uid 后重试",
+            }
+
+        videos, pages = await client.collect_weibo_posts(uid=uid, max_pages=max_pages, since_ts=since_ts)
         saved_count = 0
         for video in videos:
-            if video.get("video_id"):
-                self.save_video_data(account["account_id"], "channels", video)
-                saved_count += 1
+            if not video.get("video_id"):
+                continue
+            if not video.get("video_url"):
+                video["video_url"] = f"https://weibo.com/{uid}/{video['video_id']}"
+            self.save_video_data(account["account_id"], "weibo", video)
+            saved_count += 1
 
+        # TikHub 请求成功即视为采集成功（count=0 表示账号暂无作品，与 tiktok/youtube 一致）
         return {
-            "success": saved_count > 0,
+            "success": True,
             "count": saved_count,
             "videos": videos,
             "pages": pages,
             "source": "tikhub",
         }
 
+    async def collect_channels_profile_tikhub(
+        self,
+        account: Dict[str, Any],
+        client: TikHubClient,
+    ) -> Dict[str, Any]:
+        """视频号 profile 补齐：只取资料，不写 video_analytics（spec §4.2）。"""
+        raw_value = str(account.get("user_id") or account.get("name") or "").strip()
+        if not raw_value:
+            return {
+                "success": False,
+                "error": "视频号 profile 采集缺少 username（账号 user_id）",
+                "profile": {},
+                "errors": [],
+                "source": "tikhub",
+            }
+
+        errors: List[str] = []
+        username = raw_value
+        if not CHANNELS_FINDER_RE.match(raw_value):
+            cached = _CHANNELS_USERNAME_CACHE.get(account["account_id"]) or _CHANNELS_USERNAME_CACHE.get(raw_value)
+            if cached and CHANNELS_FINDER_RE.match(cached):
+                username = cached
+            else:
+                try:
+                    resolved = await client.resolve_channels_username(raw_value)
+                except Exception as exc:  # noqa: BLE001
+                    resolved = None
+                    errors.append(f"resolve_username: {exc}")
+                if resolved:
+                    username = resolved
+                    try:
+                        matched = await client.verify_channels_username(resolved, raw_value)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[Channels] profile 解析结果核对失败，按未确认处理: {exc}")
+                        matched = None
+                    if matched is False:
+                        return {
+                            "success": False,
+                            "error": (
+                                f"视频号 ID 核对不通过：{raw_value} 被解析到另一个账号（{resolved}），已中止"
+                            ),
+                            "profile": {},
+                            "errors": errors,
+                            "source": "tikhub",
+                        }
+                    _CHANNELS_USERNAME_CACHE[account["account_id"]] = resolved
+                    _CHANNELS_USERNAME_CACHE[raw_value] = resolved
+                else:
+                    return {
+                        "success": False,
+                        "error": f"视频号 ID 解析失败：{raw_value} 未解析出 finder username",
+                        "profile": {},
+                        "errors": errors,
+                        "source": "tikhub",
+                    }
+
+        profile: Dict[str, Any] = {}
+        try:
+            payload = await client.fetch_channels_user_profile(username=username)
+            profile = client.parse_channels_user_profile(payload)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"fetch_user_profile: {exc}")
+        if not profile:
+            try:
+                payload = await client.fetch_channels_channel_info(username=username)
+                profile = client.parse_channels_user_profile(payload)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"fetch_channel_info: {exc}")
+
+        result: Dict[str, Any] = {
+            "success": bool(profile),
+            "profile": profile,
+            "username": username,
+            "resolved_from": raw_value if username != raw_value else "",
+            "errors": errors,
+            "source": "tikhub",
+        }
+        if not profile:
+            result["error"] = "视频号资料获取失败：" + ("; ".join(errors) if errors else "响应为空")
+        return result
+
+    @staticmethod
+    def _extract_article_url(value: str) -> Optional[str]:
+        """从用户粘贴内容中提取公众号文章链接。"""
+        text = (value or "").strip()
+        match = re.search(r"https?://[^\s,，;；\"'<>]+", text)
+        return match.group(0) if match else None
+
+    @staticmethod
+    def _wechat_mp_article_video_row(
+        article: Dict[str, Any],
+        stats: Dict[str, Any],
+        username: str,
+        stats_payload: Optional[Dict[str, Any]] = None,
+        detail_payload: Optional[Dict[str, Any]] = None,
+        stats_source: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """把公众号文章 + 统计转换成可落 video_analytics 的行。
+
+        video_id：优先文章 id；无则用文章 URL 的 hash（去重且稳定）。
+        指标来源优先级：fetch_article_stats（完整）→ 列表页字段；
+        两边都拿不到的指标进 ``metrics_unavailable``，save_video_data 会写 NULL
+        而不是 0（不把「未取得」冒充成 0 播放/0 赞）。
+        raw_data 由 save_video_data 整体写入，这里平铺 article/stats/detail 便于追溯。
+        """
+        article = article or {}
+        stats = stats or {}
+        url = str(article.get("url") or "").strip()
+        article_id = str(article.get("article_id") or "").strip()
+        if not article_id:
+            if not url:
+                return None
+            article_id = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
+
+        article_unavailable = set(article.get("metrics_unavailable") or [])
+
+        def _metric(key: str) -> Optional[int]:
+            value = stats.get(key)
+            if value is not None:
+                return int(value)
+            if key not in article_unavailable and article.get(key) is not None:
+                return int(article.get(key) or 0)
+            return None
+
+        metrics = {
+            "play_count": _metric("read_num"),
+            "like_count": _metric("like_count"),
+            "comment_count": _metric("comment_count"),
+            "share_count": _metric("share_count"),
+            "collect_count": _metric("collect_count"),
+        }
+        metrics_unavailable = [key for key, value in metrics.items() if value is None]
+
+        row: Dict[str, Any] = {
+            "video_id": article_id,
+            "video_url": url,
+            "title": article.get("title") or "",
+            "cover_url": article.get("cover_url"),
+            "publish_time": article.get("publish_time"),
+            **metrics,
+            "metrics_unavailable": metrics_unavailable,
+            "article": article,
+            "stats": stats_payload if stats_payload is not None else stats,
+            "detail": detail_payload or {},
+        }
+        if stats_source:
+            row["stats_source"] = stats_source
+        return row
+
+    @staticmethod
+    def _wechat_mp_article_summary(row: Dict[str, Any]) -> Dict[str, Any]:
+        """分析页/接口用的文章简化结构；未取得指标返回 None（不是 0）。"""
+        unavailable = set(row.get("metrics_unavailable") or [])
+
+        def _summary_metric(key: str, source_key: str):
+            return None if key in unavailable else row.get(source_key)
+
+        return {
+            "article_id": row.get("video_id"),
+            "url": row.get("video_url") or "",
+            "title": row.get("title") or "",
+            "cover_url": row.get("cover_url") or "",
+            "publish_time": row.get("publish_time") or "",
+            "read_num": _summary_metric("play_count", "play_count"),
+            "like_count": _summary_metric("like_count", "like_count"),
+            "comment_count": _summary_metric("comment_count", "comment_count"),
+            "share_count": _summary_metric("share_count", "share_count"),
+            "collect_count": _summary_metric("collect_count", "collect_count"),
+            "metrics_unavailable": sorted(unavailable),
+            "stats_source": row.get("stats_source"),
+        }
+
+    @staticmethod
+    def _article_from_detail(detail_payload: Dict[str, Any], url: str) -> Dict[str, Any]:
+        """用户直接粘贴文章链接时，从详情响应中拼一条最小文章记录。"""
+        data = detail_payload.get("data") if isinstance(detail_payload, dict) else detail_payload
+        content: Dict[str, Any] = {}
+        if isinstance(data, dict):
+            for key in ("content", "article", "appmsg", "detail"):
+                nested = data.get(key)
+                if isinstance(nested, dict) and nested:
+                    content = nested
+                    break
+            if not content:
+                content = data
+        title = content.get("title") or content.get("name") or ""
+        cover = (
+            content.get("cover")
+            or content.get("cover_url")
+            or content.get("thumb_url")
+            or content.get("pic_url")
+            or content.get("cdn_url")
+            or content.get("round_head_img")
+            or content.get("hd_head_img")
+        )
+        publish_time = (
+            content.get("publish_time")
+            or content.get("create_time")
+            or content.get("update_time")
+            or content.get("date_time")
+            or content.get("ori_create_time")
+        )
+        article_id = content.get("article_id") or content.get("aid") or content.get("appmsgid") or content.get("id")
+        return {
+            "article_id": str(article_id) if article_id not in (None, "") else None,
+            "url": url,
+            "title": str(title),
+            "cover_url": cover if isinstance(cover, str) else None,
+            "publish_time": publish_time,
+            "read_num": None,
+            "like_count": None,
+            "comment_count": None,
+            "share_count": None,
+            "collect_count": None,
+            "metrics_unavailable": [
+                "read_num",
+                "like_count",
+                "comment_count",
+                "share_count",
+                "collect_count",
+            ],
+        }
+
+    async def collect_wechat_mp_articles(
+        self,
+        username: str,
+        max_articles: int = 20,
+    ) -> Dict[str, Any]:
+        """微信公众号数据回收（不是账号循环，独立公开方法，spec §4.2）。
+
+        流程：profile → 文章列表（最多 2 页、最多 max_articles 篇）→ 每篇 stats
+        （每篇 1 次计费，默认上限 20）→ 落 analytics（account_id=wechat_mp:<username>）
+        → 记录来源到 wechat_mp_store。支持直接粘贴文章 URL（自动解析 content.user_name）。
+        """
+        from myUtils import wechat_mp_store
+
+        username = (username or "").strip()
+        errors: List[str] = []
+        result: Dict[str, Any] = {
+            "success": False,
+            "count": 0,
+            "articles": [],
+            "profile": {},
+            "errors": errors,
+            "username": username,
+        }
+        if not username:
+            result["error"] = "请填写微信公众号 username（gh_ 开头 / 微信号）或文章链接"
+            return result
+
+        max_articles = max(1, min(int(max_articles or 20), 50))
+        client = get_tikhub_client()
+        if not client:
+            result["error"] = TIKHUB_NOT_CONFIGURED_MESSAGE
+            return result
+
+        article_link = self._extract_article_url(username) if ("http" in username or "mp.weixin.qq.com" in username) else None
+        source_username = username
+        prefetched_detail: Optional[Dict[str, Any]] = None
+
+        async with client as cli:
+            if article_link:
+                try:
+                    prefetched_detail = await cli.fetch_wechat_mp_article_detail(article_link)
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = f"TikHub 公众号文章详情获取失败：{exc}"
+                    return result
+                detail_data = (
+                    prefetched_detail.get("data")
+                    if isinstance(prefetched_detail, dict)
+                    else prefetched_detail
+                )
+                content: Dict[str, Any] = {}
+                if isinstance(detail_data, dict):
+                    nested = detail_data.get("content")
+                    if isinstance(nested, dict):
+                        content = nested
+                resolved = None
+                if isinstance(content, dict):
+                    resolved = content.get("user_name") or content.get("username")
+                if not resolved and isinstance(detail_data, dict):
+                    resolved = detail_data.get("user_name") or detail_data.get("username")
+                if not resolved:
+                    result["error"] = "无法从文章详情中解析公众号 username，请直接填写 gh_ 开头的公众号原始 id"
+                    return result
+                source_username = str(resolved)
+
+            # 1) 公众号资料
+            try:
+                profile_payload = await cli.fetch_wechat_mp_account_profile(source_username)
+                result["profile"] = cli.parse_wechat_mp_profile(profile_payload)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"公众号资料获取失败：{exc}")
+
+            # 2) 文章列表（最多 2 页 + max_articles 上限）
+            collected: List[Dict[str, Any]] = []
+            offset: Optional[str] = None
+            pages = 0
+            while pages < 2 and len(collected) < max_articles:
+                try:
+                    payload = await cli.fetch_wechat_mp_account_articles(source_username, offset=offset)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"公众号文章列表获取失败：{exc}")
+                    break
+                batch, next_offset = cli.parse_wechat_mp_articles(payload)
+                pages += 1
+                if not batch:
+                    break
+                for article in batch:
+                    if len(collected) >= max_articles:
+                        break
+                    collected.append(article)
+                if not next_offset or next_offset == offset:
+                    break
+                offset = next_offset
+
+            if article_link and not any(str(a.get("url") or "") == article_link for a in collected):
+                if prefetched_detail:
+                    collected.insert(0, self._article_from_detail(prefetched_detail, article_link))
+                else:
+                    collected.insert(0, {"article_id": None, "url": article_link, "title": ""})
+                collected = collected[:max_articles]
+
+            # 3) 每篇文章统计（每篇 1 次计费，上限 max_articles）
+                # fetch_article_stats 是唯一能给阅读/在看/分享/收藏的接口；
+                # 报错时回退 fetch_article_stats_h5（仅评论数），缺失指标按「未取得」处理。
+            for article in collected:
+                article_url = str(article.get("url") or "").strip()
+                stats_payload: Optional[Dict[str, Any]] = None
+                stats: Dict[str, Any] = {}
+                stats_source: Optional[str] = None
+                if article_url:
+                    try:
+                        stats_payload = await cli.fetch_wechat_mp_article_stats(article_url)
+                        stats = cli.parse_wechat_mp_article_stats(stats_payload)
+                        stats_source = "fetch_article_stats"
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(
+                            f"文章统计获取失败（{article.get('title') or article_url}）：{exc}"
+                        )
+                        try:
+                            stats_payload = await cli.fetch_wechat_mp_article_stats_h5(article_url)
+                            stats = cli.parse_wechat_mp_article_stats(stats_payload)
+                            stats_source = "fetch_article_stats_h5"
+                        except Exception as exc_h5:  # noqa: BLE001
+                            errors.append(
+                                f"文章 H5 统计兜底也失败（{article.get('title') or article_url}）：{exc_h5}"
+                            )
+                detail_payload = (
+                    prefetched_detail
+                    if article_link and article_url == article_link
+                    else None
+                )
+                row = self._wechat_mp_article_video_row(
+                    article,
+                    stats,
+                    source_username,
+                    stats_payload=stats_payload,
+                    detail_payload=detail_payload,
+                    stats_source=stats_source,
+                )
+                if not row:
+                    errors.append(f"文章缺少可用 id 与链接，跳过：{article.get('title') or ''}")
+                    continue
+                self.save_video_data(f"wechat_mp:{source_username}", "wechat_mp", row)
+                result["count"] += 1
+                result["articles"].append(self._wechat_mp_article_summary(row))
+
+            result["success"] = not (errors and not result["articles"] and not result["profile"])
+            if not result["success"]:
+                result["error"] = errors[-1] if errors else "微信公众号数据采集失败"
+
+        # 4) 记录来源（即使 0 篇也记录，方便前端回看）
+        try:
+            wechat_mp_store.upsert_source(
+                source_username,
+                nickname=result["profile"].get("nickname") or "",
+                avatar=result["profile"].get("avatar") or "",
+                description=result["profile"].get("description") or "",
+                article_count=result["count"],
+                raw_data={"profile": result["profile"], "errors": errors},
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"公众号来源保存失败：{exc}")
+
+        result["username"] = source_username
+        return result
+
     async def collect_tiktok_data_tikhub(
         self,
         account: Dict[str, Any],
         client: TikHubClient,
-        max_pages: int,
+        max_pages: Optional[int],
+        since_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         user_id = (account.get("user_id") or "").strip()
         if not user_id:
             return {"success": False, "error": "TikHub requires TikTok user_id in account.user_id"}
 
-        videos, pages = await client.collect_tiktok_posts(user_id=user_id, max_pages=max_pages)
+        videos, pages = await client.collect_tiktok_posts(user_id=user_id, max_pages=max_pages, since_ts=since_ts)
         saved_count = 0
         for video in videos:
             if video.get("video_id"):
@@ -479,13 +1083,14 @@ class VideoDataCollector:
         self,
         account: Dict[str, Any],
         client: TikHubClient,
-        max_pages: int,
+        max_pages: Optional[int],
+        since_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         channel = (account.get("user_id") or account.get("name") or "").strip()
         if not channel:
             return {"success": False, "error": "TikHub requires YouTube channel (handle/name/URL) in account.user_id"}
 
-        videos, pages = await client.collect_youtube_videos(channel=channel, max_pages=max_pages)
+        videos, pages = await client.collect_youtube_videos(channel=channel, max_pages=max_pages, since_ts=since_ts)
         saved_count = 0
         for video in videos:
             if video.get("video_id"):
@@ -1221,9 +1826,17 @@ class VideoDataCollector:
         self,
         account_ids: Optional[List[str]] = None,
         platform_filter: Optional[str] = None,
+        full: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Collect videos for all valid accounts, optionally filtered."""
+        """Collect videos for all valid accounts, optionally filtered.
+
+        full: 是否全量。
+          - None（默认）：**首次全量、之后只补最近半年**。按账号在 video_analytics
+            里是否已有记录判断「首次」，避免每次重扫全部历史。
+          - True / False：调用方显式指定（如「重新抓取」按钮传 True）。
+        """
         from myUtils.cookie_manager import cookie_manager
+        from myUtils.analytics_db import get_analytics_videos
 
         allowed_ids = set(account_ids) if account_ids else None
         platform_name = platform_filter.lower() if platform_filter else None
@@ -1254,15 +1867,30 @@ class VideoDataCollector:
                 account_id = account["account_id"]
                 cookie_file = account["cookie_file"]
 
+                # 首次全量、之后只补最近半年：按该账号是否已有数据判断。
+                if full is True:
+                    since_ts: Optional[int] = None
+                elif full is False:
+                    since_ts = INCREMENTAL_CUTOFF_TS()
+                else:
+                    try:
+                        has_rows = bool(get_analytics_videos(
+                            DB_PATH, platform=platform, account_ids=[account_id], limit=1))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[Collector] {platform}/{account_id} 历史数据查询失败，按首次全量: {exc}")
+                        has_rows = False
+                    since_ts = INCREMENTAL_CUTOFF_TS() if has_rows else None
+                window_label = "首次全量" if since_ts is None else "增量近180天"
+
                 print("\n" + "=" * 50)
-                print(f"[Collector] Collect account: {account['name']} ({platform})")
+                print(f"[Collector] Collect account: {account['name']} ({platform}) [{window_label}]")
                 print("=" * 50)
 
                 result: Optional[Dict[str, Any]] = None
                 if platform == "kuaishou":
                     if tikhub:
                         try:
-                            result = await self.collect_kuaishou_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES)
+                            result = await self.collect_kuaishou_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES, since_ts=since_ts)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(f"[Kuaishou] TikHub error, falling back: {exc}")
                             result = {"success": False, "error": f"tikhub: {exc}"}
@@ -1276,7 +1904,7 @@ class VideoDataCollector:
                 elif platform == "xiaohongshu":
                     if tikhub:
                         try:
-                            result = await self.collect_xiaohongshu_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES)
+                            result = await self.collect_xiaohongshu_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES, since_ts=since_ts)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(f"[XHS] TikHub error, falling back: {exc}")
                             result = {"success": False, "error": f"tikhub: {exc}"}
@@ -1292,7 +1920,7 @@ class VideoDataCollector:
                 elif platform == "channels":
                     if tikhub:
                         try:
-                            result = await self.collect_channels_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES)
+                            result = await self.collect_channels_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES, since_ts=since_ts)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(f"[Channels] TikHub error, falling back: {exc}")
                             result = {"success": False, "error": f"tikhub: {exc}"}
@@ -1306,7 +1934,7 @@ class VideoDataCollector:
                 elif platform == "tiktok":
                     if tikhub:
                         try:
-                            result = await self.collect_tiktok_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES)
+                            result = await self.collect_tiktok_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES, since_ts=since_ts)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(f"[TikTok] TikHub error: {exc}")
                             result = {"success": False, "error": f"tikhub: {exc}"}
@@ -1316,13 +1944,23 @@ class VideoDataCollector:
                 elif platform == "youtube":
                     if tikhub:
                         try:
-                            result = await self.collect_youtube_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES)
+                            result = await self.collect_youtube_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES, since_ts=since_ts)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(f"[YouTube] TikHub error: {exc}")
                             result = {"success": False, "error": f"tikhub: {exc}"}
                         # YouTube 无浏览器回退（需海外网络），TikHub 失败即失败
                     else:
                         result = {"success": False, "error": "TikHub API key not configured (YouTube requires TikHub)"}
+                elif platform == "weibo":
+                    if tikhub:
+                        try:
+                            result = await self.collect_weibo_data_tikhub(account, tikhub, TIKHUB_MAX_PAGES, since_ts=since_ts)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(f"[Weibo] TikHub error: {exc}")
+                            result = {"success": False, "error": f"tikhub: {exc}"}
+                        # 微博只在 TikHub 做数据回收，无浏览器回退
+                    else:
+                        result = {"success": False, "error": TIKHUB_NOT_CONFIGURED_MESSAGE}
 
                 if result:
                     results["total"] += 1

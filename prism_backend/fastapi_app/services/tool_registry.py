@@ -31,6 +31,14 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]  # fastapi_app/../.. = prism_
 REPO_ROOT = BACKEND_ROOT.parent  # Prism 根
 TOOLS_DIR = REPO_ROOT / "tools"
 
+
+def devtools_root() -> Path:
+    """跨容器共享的持久化开发者工具目录（默认 runtime-data/components/devtools）。"""
+    runtime_dir = os.getenv("PRISM_RUNTIME_DATA_DIR")
+    base = Path(runtime_dir) if runtime_dir else (REPO_ROOT / "runtime-data")
+    return base / "components" / "devtools"
+
+
 # Hermes 技能（md 文件）根目录
 SKILLS_ROOT = REPO_ROOT / "runtime-data" / "app" / "hermes-home" / "skills"
 
@@ -101,14 +109,27 @@ class DevTool:
     github_repo: str = ""  # GitHub repo（owner/repo）：外部应用按平台动态解析最新版下载链接
     asset_patterns: Dict[str, str] = field(default_factory=dict)  # 平台 -> 资产名 fnmatch 模式
     builtin: bool = False  # 内置组件（随 Prism 提供，始终视为已安装，装/不装都显示占位符）
+    storage_root: str = "tools"  # tools（仓库 tools/）或 devtools（runtime-data/components/devtools/）
 
     def target_path(self) -> Path:
-        return TOOLS_DIR / self.install_path
+        root = devtools_root() if self.storage_root == "devtools" else TOOLS_DIR
+        return root / self.install_path
+
+    def _render_cmd(self, raw: Any) -> Optional[str]:
+        cmd = _platform_cmd(raw)
+        if not cmd:
+            return None
+        target = str(self.target_path())
+        return cmd.replace("{target}", target).replace("{python}", sys.executable)
 
     def is_installed(self) -> bool:
         # 内置组件：随 Prism 本体提供，无需用户安装，始终显示为已安装。
         if self.builtin:
             return True
+        # 独立持久化目录（devtools）必须以 check 实测可执行文件为准，
+        # 避免建了空目录或中途安装失败却因目录存在误报已安装。
+        if self.storage_root == "devtools":
+            return self._check_installed()
         # install_path 为空（全局安装工具，如 computer-use-linux / ccswitch）时，
         # target_path() 会退化到 TOOLS_DIR（恒存在），导致误报已安装。
         # 此时应直接走 check 检测，而不是用目录是否存在判定。
@@ -117,7 +138,7 @@ class DevTool:
         return self._check_installed()
 
     def _check_installed(self) -> bool:
-        cmd = _platform_cmd(self.check)
+        cmd = self._render_cmd(self.check)
         if not cmd:
             return False
         try:
@@ -130,13 +151,17 @@ class DevTool:
             return False
 
     def to_dict(self) -> Dict[str, Any]:
+        install_display = (
+            str(self.target_path()) if self.storage_root == "devtools" and self.install_path
+            else self.install_path
+        )
         return {
             "id": self.id,
             "name": self.name,
             "type": self.type,
             "repo": self.repo,
             "description": self.description,
-            "install_path": self.install_path,
+            "install_path": install_display,
             "installed": self.is_installed(),
             "launchable": bool(self.launch_cmd),
             "buildable": bool(self.build_cmd),
@@ -312,6 +337,69 @@ DEV_TOOLS: List[DevTool] = [
         check="command -v computer-use-linux",
     ),
     DevTool(
+        id="trycua-driver",
+        name="TryCua Driver (独立 MCP)",
+        type="mcp",
+        repo="",
+        install_url="https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.67.0",
+        description="在 Linux Bot 桌面本地运行的 TryCua 驱动；新版 Hermes Computer Use 使用同一上游，独立入口供其他 Agent 接入。",
+        install_path="trycua-driver",
+        storage_root="devtools",
+        install_cmd={"linux": '"{python}" -m tools.install_trycua_driver "{target}"'},
+        check={"linux": 'test -x "{target}/cua-driver"'},
+        note="核对官方归档 SHA-256，只安装二进制；不启用 Cua Spaces、远程访问或公网监听。安装不代表已经接入任何 Bot。",
+    ),
+    DevTool(
+        id="agent-desktop",
+        name="agent-desktop (Vercel Labs)",
+        type="component",
+        repo="",
+        install_url="https://github.com/vercel-labs/agent-desktop",
+        description=(
+            "跨平台原生桌面无障碍树操控 CLI（Apache-2.0），按需安装到共享持久目录，"
+            "供 Linux HermesAgent / ProkBot 操控桌面应用与系统弹窗；不替代 Prism 网页发布浏览器。"
+        ),
+        install_path="agent-desktop",
+        storage_root="devtools",
+        install_cmd={
+            "win32": 'if not exist "{target}" mkdir "{target}" && npm install --prefix "{target}" --no-audit --no-fund agent-desktop',
+            "default": 'mkdir -p "{target}" && npm install --prefix "{target}" --no-audit --no-fund agent-desktop',
+        },
+        check={
+            "win32": 'if exist "{target}\\node_modules\\.bin\\agent-desktop.cmd" (exit /b 0) else (exit /b 1)',
+            "default": 'test -x "{target}/node_modules/.bin/agent-desktop"',
+        },
+        note=(
+            "独立隔离安装在 runtime-data/components/devtools/agent-desktop（Docker 多容器共享持久化）。"
+            "Linux 桌面操控需具备 DISPLAY 与 at-spi2-core；卸载仅删该独立目录，不影响主环境。"
+        ),
+    ),
+    DevTool(
+        id="scrapling-mcp",
+        name="Scrapling MCP",
+        type="mcp",
+        repo="",
+        install_url="https://github.com/D4Vinci/Scrapling",
+        description=(
+            "轻量网页抓取与自适应解析 MCP Server（BSD-3-Clause，独立 venv 安装 scrapling[ai]，"
+            "不下载额外浏览器），供 HermesAgent / ProkBot 共享抓取外部公开网页与竞品资料。"
+        ),
+        install_path="scrapling-mcp",
+        storage_root="devtools",
+        install_cmd={
+            "win32": 'if not exist "{target}" mkdir "{target}" && "{python}" -m venv "{target}\\venv" && "{target}\\venv\\Scripts\\pip.exe" install --no-cache-dir "scrapling[ai]"',
+            "default": 'mkdir -p "{target}" && "{python}" -m venv "{target}/venv" && "{target}/venv/bin/pip" install --no-cache-dir "scrapling[ai]"',
+        },
+        check={
+            "win32": 'if exist "{target}\\venv\\Scripts\\scrapling-mcp.exe" (exit /b 0) else (exit /b 1)',
+            "default": 'test -x "{target}/venv/bin/scrapling-mcp"',
+        },
+        note=(
+            "独立 venv 安装在 runtime-data/components/devtools/scrapling-mcp/venv（不执行 scrapling install，不污染 Prism 主依赖与内嵌浏览器策略）。"
+            "Docker 内 MCP 命令路径：/app/runtime-data/components/devtools/scrapling-mcp/venv/bin/scrapling-mcp，可同时配置给 Hermes 与 ProkBot。"
+        ),
+    ),
+    DevTool(
         id="hermes-agent",
         name="Hermes Agent",
         type="component",
@@ -388,7 +476,10 @@ class DevToolRegistry:
         if tool.is_installed():
             return {"success": True, "message": f"{tool.name} 已安装", "already": True}
 
-        TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+        if tool.storage_root == "devtools":
+            devtools_root().mkdir(parents=True, exist_ok=True)
+        else:
+            TOOLS_DIR.mkdir(parents=True, exist_ok=True)
 
         # 1) 克隆到 tools/<path>（有 repo 时）
         if tool.repo and tool.install_path:
@@ -403,8 +494,11 @@ class DevToolRegistry:
                 if r.returncode != 0:
                     raise RuntimeError(f"克隆失败: {r.stderr[:300]}")
 
-        # 2) 外部应用（无 install_path）：按平台解析最新版直链并打开下载
-        if not tool.install_path:
+        # 2) 外部应用（无 install_path **且没有安装命令**）：按平台解析最新版直链并打开下载。
+        # 有 install_cmd 的工具（如 computer-use-linux 走 npm install -g）即使没有
+        # install_path 也必须走第 3 步执行命令；否则会被当成「外部应用」直接返回
+        # 「安装完成」——命令从未执行，界面却报成功（2026-11-22 实测 0.1s 就"装完"）。
+        if not tool.install_path and not tool._render_cmd(tool.install_cmd):
             if tool.github_repo:
                 patterns = tool.asset_patterns or {}
                 pattern = patterns.get(_current_platform_key()) or ""
@@ -426,21 +520,45 @@ class DevToolRegistry:
                     "already": False,
                     "install_url": tool.install_url,
                 }
-            return {"success": True, "message": f"{tool.name} 安装完成", "already": False}
-
-        # 3) 源码工具：执行安装命令（npm/pnpm 等）
-        install_cmd = _platform_cmd(tool.install_cmd)
-        if install_cmd:
-            cwd = str(tool.target_path()) if tool.install_path and tool.target_path().exists() else str(REPO_ROOT)
-            logger.info(f"[Tools] 安装 {tool.name}: {install_cmd}")
-            r = subprocess.run(
-                install_cmd, shell=True, capture_output=True, text=True,
-                timeout=1200, cwd=cwd,
-                **hidden_process_kwargs(),
+            # 到这里说明：没有 install_path、没有安装命令、既解析不到直链也没有下载页。
+            # 这种情况**什么也没做**，绝不能回「安装完成」（那正是 2026-11-22 的假成功来源）。
+            raise RuntimeError(
+                f"{tool.name} 没有可用的安装方式：既没有安装命令，也没有下载地址；"
+                "请检查工具定义或在目标环境手动安装"
             )
-            if r.returncode != 0 and not tool.is_installed():
-                logger.warning(f"[Tools] {tool.name} 安装命令返回非零但可继续: {r.stderr[:200]}")
-                # 不抛错，clone 本身可能已满足（源码工具）
+        install_cmd = tool._render_cmd(tool.install_cmd)
+        if not install_cmd:
+            raise RuntimeError(
+                f"{tool.name} 没有可用的安装命令，也没有下载地址；请检查工具定义"
+            )
+        # install_path 为空（全局安装工具）时 target_path() 会退化成 TOOLS_DIR，
+        # 不能拿它当 cwd，否则 npm 会在工具目录里跑。
+        cwd = (
+            str(tool.target_path())
+            if tool.install_path and tool.target_path().exists()
+            else str(REPO_ROOT)
+        )
+        logger.info(f"[Tools] 安装 {tool.name}: {install_cmd} (cwd={cwd})")
+        r = subprocess.run(
+            install_cmd, shell=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            timeout=1200, cwd=cwd,
+            **hidden_process_kwargs(),
+        )
+        if r.returncode != 0 and not tool.is_installed():
+            logger.warning(f"[Tools] {tool.name} 安装命令返回非零但可继续: {(r.stderr or '')[:200]}")
+            # 不抛错，clone 本身可能已满足（源码工具）
+
+        # 安装命令跑完不等于装上了：npm 可能装到了当前进程 PATH 之外、
+        # 或干脆静默失败。这里必须复核一次，否则界面会报「安装完成」而卡片仍是
+        # 未安装（2026-11-22 实测：computer-use-linux 就是这样）。
+        if not tool.is_installed():
+            detail = (r.stderr or r.stdout or "").strip().splitlines()
+            hint = f"：{detail[-1][:200]}" if detail else ""
+            raise RuntimeError(
+                f"{tool.name} 安装未完成——命令已执行但检测不到可执行文件"
+                f"（检测方式：{tool._render_cmd(tool.check) or '未配置'}）{hint}"
+            )
 
         return {"success": True, "message": f"{tool.name} 安装完成", "already": False}
 
@@ -465,8 +583,9 @@ class DevToolRegistry:
             shutil.rmtree(target, ignore_errors=True)
             removed = True
         # 全局安装的工具（computer-use-linux）用 npm uninstall
-        if "npm install -g" in tool.install_cmd:
-            pkg = tool.install_cmd.split("npm install -g")[-1].strip()
+        raw_install_cmd = tool._render_cmd(tool.install_cmd) or ""
+        if "npm install -g" in raw_install_cmd:
+            pkg = raw_install_cmd.split("npm install -g")[-1].strip()
             if pkg:
                 subprocess.run(["npm", "uninstall", "-g", pkg], capture_output=True, timeout=120, **hidden_process_kwargs())
                 removed = True

@@ -15,6 +15,7 @@ class PlatformType(str, Enum):
     TENCENT = "tencent"
     YOUTUBE = "youtube"
     TIKTOK = "tiktok"
+    WEIBO = "weibo"
 
 
 class LoginMethod(str, Enum):
@@ -62,6 +63,7 @@ class SmsVerificationRequest(BaseModel):
 
 
 class SmsLoginRequest(BaseModel):
+    browser_display: Literal["auto", "remote", "vnc"] = "auto"
     login_role: Literal["creator", "mcn"] = "creator"
     platform: Literal["douyin", "kuaishou", "xiaohongshu", "bilibili"]
     account_id: str = Field(min_length=1, max_length=100)

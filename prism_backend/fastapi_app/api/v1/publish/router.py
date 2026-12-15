@@ -713,3 +713,66 @@ async def selenium_debug_capture(req: SeleniumDebugCaptureRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"capture failed: {str(e)}")
+
+
+class NotePresetSaveRequest(BaseModel):
+    preset_id: str = Field(..., min_length=1, max_length=80, description="预设 ID（同 ID 覆盖）")
+    preset_name: str = Field(..., min_length=1, max_length=120, description="预设名称")
+    platform: str = Field(default="all", description="douyin / xiaohongshu / kuaishou / bilibili / wechat_mp / all")
+    title: str = Field(default="", description="图文标题")
+    note: str = Field(default="", description="图文正文")
+    tags: List[str] = Field(default_factory=list, description="话题标签")
+    images: List[str] = Field(default_factory=list, description="有序图片路径列表")
+    image_file_ids: List[int] = Field(default_factory=list, description="有序图片素材 ID 列表")
+    declaration: str = Field(default="", description="内容自主声明")
+    settings: dict = Field(default_factory=dict, description="平台专属配置")
+
+
+@router.get("/note-presets", summary="获取图文发布预设列表")
+async def get_note_presets(platform: Optional[str] = Query(None, description="按平台筛选")):
+    try:
+        from fastapi_app.services.note_presets import list_note_presets
+        return list_note_presets(platform=platform)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"获取图文预设列表失败: {e}")
+        raise HTTPException(status_code=500, detail=f"获取图文预设失败: {str(e)}")
+
+
+@router.post("/note-presets", summary="保存或更新图文发布预设")
+async def upsert_note_preset(req: NotePresetSaveRequest):
+    try:
+        from fastapi_app.services.note_presets import save_note_preset
+        return save_note_preset(
+            preset_id=req.preset_id,
+            preset_name=req.preset_name,
+            platform=req.platform,
+            title=req.title,
+            note=req.note,
+            tags=req.tags,
+            images=req.images,
+            image_file_ids=req.image_file_ids,
+            declaration=req.declaration,
+            settings_data=req.settings,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"保存图文预设失败: {e}")
+        raise HTTPException(status_code=500, detail=f"保存图文预设失败: {str(e)}")
+
+
+@router.delete("/note-presets/{preset_id}", summary="删除图文发布预设")
+async def remove_note_preset(preset_id: str):
+    try:
+        from fastapi_app.services.note_presets import delete_note_preset
+        res = delete_note_preset(preset_id)
+        if not res.get("success"):
+            raise HTTPException(status_code=404, detail=res.get("message") or "未找到该图文预设")
+        return res
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"删除图文预设失败: {e}")
+        raise HTTPException(status_code=500, detail=f"删除图文预设失败: {str(e)}")

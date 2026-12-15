@@ -21,7 +21,9 @@ export function TaskVerifications({ showEmpty = false, taskId }: { showEmpty?: b
       const payload = await response.json()
       return Array.isArray(payload.events) ? payload.events : []
     },
-    refetchInterval: 2000,
+    // 2 秒轮询会把后端日志刷满（任务页每行各挂一份），改成 20 秒且后台暂停。
+    refetchInterval: 20000,
+    refetchIntervalInBackground: false,
   })
   const events = taskId ? allEvents.filter(event => event.task_id === taskId) : allEvents
   async function submit(event: Verification) {

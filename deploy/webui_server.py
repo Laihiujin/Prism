@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prism 本地一键部署 Web UI（纯标准库 HTTP 服务器）。
 
-用 `python3 deploy/deploy.py webui` 启动（或 `./deploy.sh`）。
+用 `python3 deploy/deploy.py webui` 启动。
 仅监听 127.0.0.1（默认端口 8440），供本机浏览器驱动一条命令完成部署。
 
 接口：

@@ -35,10 +35,11 @@ async def create_playwright_browser_windows(playwright_instance, headless=True):
     try:
         browser = await playwright_instance.chromium.launch(
             headless=headless,
-            # Windows特定选项
+            # Windows 支持 Chromium 沙箱：只保留反自动化标记。
+            # （patchright 会在未显式开启沙箱时自动追加 --no-sandbox，
+            #  这里再写一遍就是重复的、不受支持的命令行标记。）
             args=[
                 '--disable-blink-features=AutomationControlled',
-                '--no-sandbox',  # 在某些Windows环境下需要
             ]
         )
         return browser
@@ -47,7 +48,7 @@ async def create_playwright_browser_windows(playwright_instance, headless=True):
         print(f"第一次启动失败: {e}，尝试备用方案...")
         browser = await playwright_instance.chromium.launch(
             headless=headless,
-            args=['--no-sandbox', '--disable-setuid-sandbox']
+            args=['--disable-blink-features=AutomationControlled']
         )
         return browser
 

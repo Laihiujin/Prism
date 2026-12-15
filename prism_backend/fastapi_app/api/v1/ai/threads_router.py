@@ -14,7 +14,7 @@ from fastapi_app.core.config import settings
 router = APIRouter(prefix="/threads", tags=["ai_threads"])
 
 # 数据库路径
-DB_PATH = settings.DATABASE_PATH
+DB_PATH = settings.DATABASE_PATH  # 跟随当前工作区（settings.DATA_DIR）
 
 
 def init_threads_tables():

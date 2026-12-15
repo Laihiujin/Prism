@@ -7,9 +7,13 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app_new.platforms.douyin_sms import inspect_sms, perform_sms_action
 from patchright.async_api import async_playwright
+from myUtils.automation_context_factory import create_context_with_policy
 
 
-CHOICE = '''<h2>身份验证</h2><button onclick="document.body.setAttribute('data-requested','true')">接收短信验证码</button><button>发送短信验证</button>'''
+CHOICE = '''<h2>身份验证</h2><button id="choose">接收短信验证码</button><button>发送短信验证</button>'''
+SEND = '''<section><h2>短信验证码</h2><p id="receipt"></p><input placeholder="请输入验证码">
+<button onclick="document.querySelector('#receipt').textContent = '短信已发送至您的手机'; document.body.dataset.requested = 'true';">获取验证码</button>
+<button>验证</button></section>'''
 CODE = '''<section><h2>接收短信验证码</h2><p>短信已发送至 176******30</p>
 <input placeholder="请输入验证码"><button id="resend" onclick="document.body.setAttribute('data-resent','true')">47s后重新发送</button>
 <button onclick="document.body.setAttribute('data-submitted',document.querySelector('section input').value)">验证</button>
@@ -20,15 +24,22 @@ class SmsBrowserTests(unittest.TestCase):
     def test_verification_flow_and_frame_isolation(self):
         async def scenario():
             async with async_playwright() as playwright:
-                browser = await playwright.chromium.launch(channel="chrome", headless=True)
+                browser, context, _, _ = await create_context_with_policy(
+                    playwright, platform="douyin", account_id=None, headless=True, force_ephemeral=True
+                )
                 try:
-                    page = await browser.new_page()
+                    page = await context.new_page()
                     await page.set_content('<input placeholder="请输入验证码" id="background">' + CHOICE)
                     _, state = await inspect_sms(page)
                     self.assertEqual(state["stage"], "choose")
                     with self.assertRaises(ValueError):
                         await perform_sms_action(page, "submit", "123456")
-                    await perform_sms_action(page, "request")
+                    await page.locator("#choose").evaluate(
+                        "(el, html) => el.onclick = () => { el.replaceWith(document.createRange().createContextualFragment(html)); }",
+                        SEND,
+                    )
+                    result = await perform_sms_action(page, "request")
+                    self.assertIn("确认发送", result["message"])
                     self.assertTrue(await page.locator('body').get_attribute('data-requested'))
                     await page.set_content('<input placeholder="请输入验证码" id="background">' + CODE)
                     _, state = await inspect_sms(page)

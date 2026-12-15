@@ -34,7 +34,9 @@ async def _open_context_with_policy(playwright, platform: str, file_path: Path):
         account_id=account_id,
         headless=HEADLESS_FLAG,
         storage_state=str(file_path),
-        launch_kwargs={"args": ["--no-sandbox"]},
+        # 不带 --no-sandbox：沙箱策略由 create_context_with_policy → build_browser_args
+        # 统一处理，避免重复 / 不受支持的命令行标记
+        launch_kwargs={},
     )
 
 

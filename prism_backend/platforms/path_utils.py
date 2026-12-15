@@ -39,22 +39,45 @@ def _load_settings_dirs() -> tuple[Path, Path]:
         videos_dir = Path(settings.VIDEO_FILES_DIR)
         return cookies_dir, videos_dir
     except Exception:
-        env_dir = os.getenv("PRISM_DATA_DIR")
-        if env_dir:
-            return Path(env_dir) / "cookiesFile", _PRISM_BACKEND_DIR / "videoFile"
-        if _is_dev_repo(_PRISM_BACKEND_DIR):
-            return _PRISM_BACKEND_DIR / "cookiesFile", _PRISM_BACKEND_DIR / "videoFile"
-        appdata = os.getenv("APPDATA")
-        localappdata = os.getenv("LOCALAPPDATA")
-        candidates = []
-        if appdata:
-            candidates.append(Path(appdata) / "Prism" / "data" / "cookiesFile")
-        if localappdata and localappdata != appdata:
-            candidates.append(Path(localappdata) / "Prism" / "data" / "cookiesFile")
-        for candidate in candidates:
-            if candidate.exists():
-                return candidate, _PRISM_BACKEND_DIR / "videoFile"
+        pass
+    env_dir = os.getenv("PRISM_DATA_DIR")
+    if env_dir:
+        return Path(env_dir) / "cookiesFile", _PRISM_BACKEND_DIR / "videoFile"
+    if _is_dev_repo(_PRISM_BACKEND_DIR):
         return _PRISM_BACKEND_DIR / "cookiesFile", _PRISM_BACKEND_DIR / "videoFile"
+    appdata = os.getenv("APPDATA")
+    localappdata = os.getenv("LOCALAPPDATA")
+    candidates = []
+    if appdata:
+        candidates.append(Path(appdata) / "Prism" / "data" / "cookiesFile")
+    if localappdata and localappdata != appdata:
+        candidates.append(Path(localappdata) / "Prism" / "data" / "cookiesFile")
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate, _PRISM_BACKEND_DIR / "videoFile"
+    return _PRISM_BACKEND_DIR / "cookiesFile", _PRISM_BACKEND_DIR / "videoFile"
+
+
+def _material_dirs() -> list[Path]:
+    """素材可能所在的目录（可在系统设置里配置根目录，按优先级排列）。
+
+    返回顺序：配置的视频/图片/封面目录 → 历史 videoFile 目录。
+    每次都实时读取配置，切换根目录后无需重启即可生效。
+    """
+    dirs: list[Path] = []
+    try:
+        from fastapi_app.services import storage_locations
+
+        roots = storage_locations.resolve_roots()
+        dirs.extend([roots["video"], roots["image"], roots["cover"]])
+        legacy = storage_locations.legacy_directory()
+        if legacy:
+            dirs.append(legacy)
+    except Exception:
+        pass
+    if _VIDEOS_DIR not in dirs:
+        dirs.append(_VIDEOS_DIR)
+    return dirs
 
 
 _COOKIES_DIR, _VIDEOS_DIR = _load_settings_dirs()
@@ -160,18 +183,27 @@ def resolve_video_file(value: str) -> str:
     if p.is_absolute() or _is_windows_abs_path(value):
         if p.exists():
             return str(p)
-        # Repo moved / path stale: fall back to current videoFile by segment then basename.
-        value = _fallback_to_dir_by_segment(str(value), _VIDEOS_DIR, "videoFile")
-        value = _fallback_to_dir_by_name(value, _VIDEOS_DIR)
-        return str(value)
-    # 相对路径：剥掉 "videoFile/" 前缀（若有），再拼到 VIDEO_FILES_DIR。
-    # 兼容 "videoFile/foo.mp4" 与 "foo.mp4" 两种写法，避免双写 videoFile/videoFile/。
+        # Repo moved / path stale: fall back to current material dirs by segment then basename.
+        for base in _material_dirs():
+            mapped = _fallback_to_dir_by_segment(str(value), base, base.name)
+            if Path(mapped).exists():
+                return mapped
+            by_name = base / _basename(value)
+            if by_name.exists():
+                return str(by_name)
+        return _fallback_to_dir_by_name(value, _VIDEOS_DIR)
+    # 相对路径：剥掉 "videoFile/"/"covers/" 前缀（若有），再按配置目录解析。
+    # 兼容 "videoFile/foo.mp4"、"covers/x.png" 与 "foo.mp4" 三种写法。
     s = str(value).replace("\\", "/")
-    if s.startswith("videoFile/"):
-        s = s[len("videoFile/"):]
-    value = _fallback_to_dir_by_segment(s, _VIDEOS_DIR, "videoFile")
-    candidate = _VIDEOS_DIR / value
-    return str(candidate)
+    for prefix in ("videoFile/", "imageFiles/", "covers/"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    for base in _material_dirs():
+        candidate = base / s
+        if candidate.exists():
+            return str(candidate)
+    return str(_VIDEOS_DIR / s)
 
 
 def resolve_image_file(value: str) -> str:

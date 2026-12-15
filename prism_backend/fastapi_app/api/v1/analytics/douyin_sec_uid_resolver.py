@@ -273,9 +273,14 @@ class DouyinSecUidResolver:
         """
         try:
             from utils.automation_provider import async_playwright
-            
+            from myUtils.launch_sandbox import prepare_chromium_launch
+
             async with async_playwright() as p:
-                browser = await p.chromium.launch(headless=True)
+                # 沙箱统一收口：root 下先降权，沙箱不可用才退回一份 --no-sandbox。
+                # 这里不指定 executable_path，走 Playwright 自带浏览器，
+                # 也仍然需要同一套沙箱策略。
+                launch_opts, _ = prepare_chromium_launch({}, executable_path="")
+                browser = await p.chromium.launch(headless=True, **launch_opts)
                 
                 # 设置 cookie
                 context_options = {}

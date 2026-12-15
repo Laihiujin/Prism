@@ -1,9 +1,10 @@
 """
 账号管理API路由
 """
-from fastapi import APIRouter, Body, HTTPException, status, Depends
-from typing import Optional, Any, Dict
+from fastapi import APIRouter, Body, HTTPException, status, Depends, Query
+from typing import Optional, Any, Dict, Literal
 import asyncio
+import re
 import subprocess
 from datetime import datetime, timezone
 import json
@@ -37,7 +38,68 @@ _PLATFORM_PROFILE_URLS = {
     "channels": "https://channels.weixin.qq.com/platform",
     "tiktok": "https://www.tiktok.com/tiktokstudio/upload",
     "youtube": "https://studio.youtube.com/",
+    "weibo": "https://weibo.com/",
+    "wechat_mp": "https://mp.weixin.qq.com/",
 }
+
+
+def _parse_weibo_profile_payload(payload: Any) -> Dict[str, Any]:
+    """容错解析 TikHub 微博用户信息响应（data 包裹或直接数据对象）。"""
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    if isinstance(data, dict):
+        for key in ("user", "user_info", "profile"):
+            nested = data.get(key)
+            if isinstance(nested, dict):
+                data = nested
+                break
+    if not isinstance(data, dict):
+        return {}
+    uid = data.get("uid") or data.get("id") or data.get("idstr") or data.get("user_id")
+    name = data.get("nickname") or data.get("screen_name") or data.get("name")
+    avatar = (
+        data.get("avatar")
+        or data.get("avatar_large")
+        or data.get("profile_image_url")
+        or data.get("avatar_hd")
+    )
+    profile: Dict[str, Any] = {}
+    if uid:
+        profile["user_id"] = str(uid)
+    if name:
+        profile["name"] = str(name)
+    if avatar:
+        profile["avatar"] = str(avatar)
+    return profile
+
+
+def _normalize_weibo_profile(profile: Any) -> Dict[str, Any]:
+    """统一微博资料键名：TikHub parse 返回 uid/nickname，本地后备返回 user_id/name。"""
+    if not isinstance(profile, dict):
+        return {}
+    uid = profile.get("user_id") or profile.get("uid") or profile.get("id") or profile.get("idstr")
+    name = profile.get("name") or profile.get("nickname") or profile.get("screen_name")
+    avatar = (
+        profile.get("avatar")
+        or profile.get("avatar_large")
+        or profile.get("profile_image_url")
+    )
+    normalized: Dict[str, Any] = {}
+    if uid:
+        normalized["user_id"] = str(uid)
+    if name:
+        normalized["name"] = str(name)
+    if avatar:
+        normalized["avatar"] = str(avatar)
+    return normalized
+
+
+def _normalize_weibo_uid(raw: Any) -> str:
+    """微博 user_id 实为 uid：允许纯数字或粘贴主页 URL（https://weibo.com/u/<uid>）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    match = re.search(r"/u/(\d+)", text) or re.search(r"(\d{4,})", text)
+    return match.group(1) if match else text
 
 
 router = APIRouter(tags=["账号管理"])
@@ -248,9 +310,9 @@ async def bind_twitter_account(payload: dict = Body(...)):
 @router.post("/{account_id}/enrich-tikhub", response_model=Response[dict], summary="用 TikHub 反查补全账号真实信息")
 async def enrich_account_tikhub(account_id: str):
     """
-    用 TikHub 反查补全 TikTok/YouTube 账号的账号名（uniqueId）、昵称、头像。
+    用 TikHub 反查补全 TikTok/YouTube/微博 账号的账号名（uniqueId / 微博昵称）、昵称、头像。
 
-    适用于 TikTok/YouTube：登录时本地只拿到数字 uid / 占位名，
+    适用于 TikTok/YouTube/微博：登录时本地只拿到数字 uid / 占位名，
     通过 TikHub 的用户资料接口反查真实 uniqueId、昵称、头像并写回账号库。
     """
     try:
@@ -259,8 +321,8 @@ async def enrich_account_tikhub(account_id: str):
             raise NotFoundException(f"账号不存在: {account_id}")
 
         platform = (account.get("platform") or "").strip().lower()
-        if platform not in ("tiktok", "youtube"):
-            raise BadRequestException(f"平台 {platform} 暂不支持 TikHub 反查补全（仅 tiktok/youtube）")
+        if platform not in ("tiktok", "youtube", "weibo"):
+            raise BadRequestException(f"平台 {platform} 暂不支持 TikHub 反查补全（仅 tiktok/youtube/weibo）")
 
         user_id = (account.get("user_id") or "").strip()
         if not user_id:
@@ -279,7 +341,20 @@ async def enrich_account_tikhub(account_id: str):
             lookup = (account.get("name") or account.get("note") or "").strip() or user_id
 
         async with tikhub as client:
-            profile = await client.fetch_account_profile(platform, lookup)
+            if platform == "weibo":
+                # 微博走 Web V2 用户信息接口（语义键 weibo_user_info，uid 必填）。
+                fetch_weibo = getattr(client, "fetch_weibo_user_info", None)
+                if not callable(fetch_weibo):
+                    raise BadRequestException("当前 TikHub 客户端不支持微博接口，请升级后重试")
+                try:
+                    payload = await fetch_weibo(lookup)
+                except Exception as exc:  # noqa: BLE001
+                    raise BadRequestException(f"TikHub 微博反查失败：{exc}") from exc
+                parser = getattr(client, "parse_weibo_user_info", None)
+                profile = parser(payload) if callable(parser) else _parse_weibo_profile_payload(payload)
+                profile = _normalize_weibo_profile(profile)
+            else:
+                profile = await client.fetch_account_profile(platform, lookup)
 
         if not profile:
             return Response(
@@ -371,7 +446,7 @@ async def get_creator_center_data(account_id: str):
 
 
 @router.post("/{account_id}/creator-center/open", response_model=Response[dict])
-async def open_creator_center(account_id: str):
+async def open_creator_center(account_id: str, view: Literal["home", "publish"] = Query("home")):
     """
     打开该账号对应平台的创作中心（使用该账号 cookie 登录态）。
 
@@ -383,6 +458,11 @@ async def open_creator_center(account_id: str):
             raise NotFoundException(f"账号不存在: {account_id}")
 
         platform = (account.get("platform") or "").strip().lower()
+        from fastapi_app.services.creator_publish_targets import creator_publish_url
+        try:
+            target_url = creator_publish_url(platform) if view == "publish" else None
+        except ValueError as exc:
+            raise BadRequestException(str(exc)) from exc
         cookie_file = account.get("cookie_file") or account.get("cookieFile")
         if not cookie_file:
             raise BadRequestException("该账号缺少 cookie_file，无法打开创作中心")
@@ -407,15 +487,19 @@ async def open_creator_center(account_id: str):
                 storage_state=storage_state,
                 account_id=account_id,
                 apply_fingerprint=True,
+                url=target_url,
             )
             return Response(success=True, data=data)
         except Exception as e:
-            if platform != "bilibili":
-                raise
-            logger.warning(f"B站打开创作中心失败，尝试 biliup 登录: {e}")
-            data = await _open_bilibili_creator_center_with_biliup(account_id, p)
-            return Response(success=True, data=data)
+            # No biliup fallback here: `biliup login` is an interactive terminal menu and always
+            # fails from the backend ("IO error: not a terminal"), hiding the real cause.
+            friendly = _creator_center_error_message(str(e))
+            if friendly:
+                raise HTTPException(status_code=friendly[0], detail=friendly[1])
+            raise
 
+    except HTTPException:
+        raise
     except NotFoundException as e:
         raise HTTPException(status_code=404, detail=str(e))
     except BadRequestException as e:
@@ -483,6 +567,55 @@ async def fetch_account_sec_uid(account_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _creator_center_error_message(error: str):
+    """Map known worker failures to a clear status + message instead of a bare 500."""
+    if "socket directory" in error:
+        # Chrome 在 $TMPDIR 下建 ProcessSingleton 的 socket 目录。TMPDIR 不可写时
+        # 它只会说 "Failed to create socket directory" + "Failed to create a
+        # ProcessSingleton"，看起来像 profile 被占用，实际 profile 完全干净。
+        return 409, (
+            "浏览器无法创建临时 socket 目录，打不开创作者中心。"
+            "这不是账号被占用，而是浏览器降权后的临时目录（TMPDIR）不可写；"
+            "请先在 设置 → 浏览器管理中重启 Worker 后重试。"
+        )
+    if "Opening in existing browser session" in error:
+        return 409, (
+            "浏览器配置目录冲突（检测到已有同会话正在运行，或父目录权限导致回退到了默认配置目录）。"
+            "请稍后重试；若反复出现，请在 设置 → 浏览器管理中重启 Worker。"
+        )
+    if "ProcessSingleton" in error or "profile directory" in error:
+        return 409, (
+            "该账号的浏览器配置目录仍被占用，打不开创作者中心。"
+            "若桌面上看不到这个账号的窗口，通常是上一次浏览器异常退出（或容器重建）留下的锁；"
+            "请先结束该账号已打开的窗口后重试。"
+        )
+    if "SingletonLock" in error:
+        return 409, (
+            "该账号的浏览器配置目录被另一台机器的旧进程锁定（常见于 Docker 重建后），"
+            "已尝试清理失效的锁但仍被占用；请在设置 → 浏览器管理中重启 Worker 后重试。"
+        )
+    if "Login required" in error or "cookies may be expired" in error:
+        # Worker 打开后判断登录态失败（401）：这是登录态问题，不是浏览器打不开。
+        # 原样透传会变成 500「启动 Chromium 失败」，把用户引到浏览器设置上。
+        detail = error.split("):", 1)[1].strip() if "):" in error else ""
+        return 401, (
+            "该账号的登录态已失效（浏览器打开后被平台送回登录页），请先在账号页重新扫码登录。"
+            + (f"（{detail}）" if detail else "")
+        )
+    if "浏览器启动失败" in error:
+        return 502, error
+    if "Persona Studio" in error and ("不可达" in error or "unreachable" in error.lower()):
+        return 503, "Persona Studio 服务未启动（127.0.0.1:8787），该账号使用 Persona 浏览器，请先启动 Persona 服务。"
+    if "ERR_NAME_NOT_RESOLVED" in error or "ERR_NAME_RESOLUTION_FAILED" in error:
+        return 502, (
+            "浏览器无法解析平台域名（DNS 解析失败），通常是本机网络或代理/VPN 临时异常。"
+            "请确认网络可用后重试；若正在使用代理/VPN，请让该平台域名走直连。"
+        )
+    if "ERR_INTERNET_DISCONNECTED" in error or "ERR_NETWORK_CHANGED" in error:
+        return 502, "浏览器所在机器网络已断开或正在切换，请检查网络连接后重试。"
+    return None
+
+
 def _build_storage_state_from_biliup_cookie(cookie_data: Dict[str, Any]) -> Dict[str, Any]:
     from uploader.bilibili_uploader.cookie_refresher import to_biliup_cookie_format
 
@@ -497,27 +630,15 @@ async def _open_bilibili_creator_center_with_biliup(
     account_id: str,
     cookie_path: Path,
 ) -> Dict[str, Any]:
-    biliup_exe = Path(__file__).resolve().parents[4] / "uploader" / "bilibili_uploader" / "biliup.exe"
-    if not biliup_exe.exists():
-        raise BadRequestException(f"biliup.exe 不存在: {biliup_exe}")
-
-    cookie_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [str(biliup_exe), "-u", str(cookie_path), "login"]
-
-    # 抑制 biliup.exe 的标准输出，防止日志爆炸
-    await asyncio.to_thread(
-        subprocess.run,
-        cmd,
-        check=True,
-        cwd=str(biliup_exe.parent),
-        stdout=subprocess.DEVNULL,  # 抑制标准输出
-        stderr=subprocess.DEVNULL,  # 抑制标准错误
-    )
-
+    # `biliup login` is an interactive terminal menu; run from the backend it always exits 1
+    # ("IO error: not a terminal"). Never spawn it here: reuse an existing biliup cookie or ask
+    # for the non-interactive QR login (account page / prism_login_qrcode_image platform=bilibili).
+    if not cookie_path.is_file():
+        raise BadRequestException("B站登录信息不存在，请在账号页用扫码登录（biliup 的终端登录无法在后台运行）")
     cookie_data = json.loads(cookie_path.read_text(encoding="utf-8"))
     storage_state = _build_storage_state_from_biliup_cookie(cookie_data)
     if not storage_state.get("cookies"):
-        raise BadRequestException("biliup 登录未获取到有效 Cookie")
+        raise BadRequestException("B站登录信息无效或已过期，请在账号页用扫码重新登录")
 
     try:
         extracted = cookie_manager._extract_user_info_from_cookie("bilibili", cookie_data) or {}
@@ -608,11 +729,30 @@ async def update_account(account_id: str, update_data: AccountUpdate):
     更新账号信息
 
     - **account_id**: 账号ID
-    - 可更新字段: name, note, status, avatar, original_name
+    - 可更新字段: name（账号名）、note（备注）、status、avatar、original_name
     """
     try:
         # 只包含非None的字段
         data = update_data.dict(exclude_unset=True)
+        # 账号名 / 备注都允许清空（空账号名没有意义，直接拒绝，避免列表出现空白行）
+        if "name" in data:
+            name_value = (data.get("name") or "").strip()
+            if not name_value:
+                raise BadRequestException("账号名不能为空；如需去掉自定义名，请使用「还原账号名」")
+            if len(name_value) > 100:
+                raise BadRequestException("账号名最长 100 个字符")
+            data["name"] = name_value
+        if "note" in data and isinstance(data.get("note"), str):
+            if len(data["note"]) > 500:
+                raise BadRequestException("备注最长 500 个字符")
+        # 微博：user_id 存的是 uid；允许用户粘贴主页 URL（https://weibo.com/u/<uid>），入库前归一化。
+        if data.get("user_id"):
+            try:
+                current = cookie_manager.get_account_by_id(account_id)
+            except Exception:
+                current = None
+            if (current or {}).get("platform") == "weibo":
+                data["user_id"] = _normalize_weibo_uid(data["user_id"])
         result = await account_service.update_account(account_id, data)
         return StatusResponse(**result)
     except NotFoundException as e:
@@ -621,6 +761,34 @@ async def update_account(account_id: str, update_data: AccountUpdate):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"更新账号失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{account_id}/restore-name", response_model=Response[dict], summary="把账号名还原为平台原始显示名")
+async def restore_account_name(account_id: str):
+    """
+    还原账号名
+
+    从该账号自己的 cookie 文件里重新解析平台显示名并写回 `name`（备注不动）。
+    解析不到时返回 400，由前端提示手动填写；不会借用其他账号的资料。
+    """
+    try:
+        account = account_service.manager.get_account_by_id(account_id)
+        if not account:
+            raise NotFoundException(f"账号不存在: {account_id}")
+        detected = account_service.manager.extract_platform_identity(account_id)
+        if not detected:
+            raise BadRequestException("未能从账号登录信息中解析出原始名称，请手动填写账号名")
+        result = await account_service.update_account(account_id, {"name": detected})
+        return Response(
+            success=True,
+            message=result.get("message", "账号名已还原"),
+            data={"name": detected, "previous_name": account.get("name")},
+        )
+    except (NotFoundException, BadRequestException):
+        raise
+    except Exception as e:
+        logger.error(f"还原账号名失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -974,6 +1142,73 @@ async def set_account_persona_proxy(account_id: str, region: str = Body(..., emb
     }
 
 
+@router.get("/{account_id}/browser-engine", response_model=Response[dict])
+async def get_account_browser_engine_route(account_id: str):
+    """读取账号当前浏览器后端（patchright 本机 / persona）以及 Persona 引擎。"""
+    from fastapi_app.services.browser_engine import get_account_browser_engine
+
+    try:
+        result = await get_account_browser_engine(account_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    result["backend"] = result.get("browser_backend")
+    return {"success": True, "data": result}
+
+
+@router.put("/{account_id}/browser-engine", response_model=Response[dict])
+async def set_account_browser_engine_route(account_id: str, backend: str = Body(..., embed=True)):
+    """切换账号浏览器后端：patchright（本机启动）或 persona（Persona CDP）。
+
+    两者不是同一种东西：
+    - patchright：Prism 自己 launch()，文件按本地路径直接注入，大小不受限。
+    - persona：经 connect_over_cdp 连接，Playwright 必须把文件内容走协议传输，
+      单个文件达到 50MB 即被驱动拒绝（Locator.set_input_files: Cannot transfer
+      files larger than 50Mb to a browser not co-located with the server）。
+    """
+    from fastapi_app.services.browser_backend import (
+        PERSONA_ENGINES,
+        default_persona_engine,
+    )
+    from fastapi_app.services.browser_engine import set_account_browser_engine
+    from fastapi_app.services.persona_client import get_persona_client
+
+    backend = (backend or "").strip().lower()
+    if backend not in ("patchright", "persona"):
+        raise HTTPException(
+            status_code=400, detail=f"未知后端: {backend}，可选: patchright, persona"
+        )
+    binding = cookie_manager.get_account_binding(account_id)
+    if not binding:
+        raise HTTPException(status_code=404, detail=f"账号不存在: {account_id}")
+
+    try:
+        if backend == "patchright":
+            result = await set_account_browser_engine(account_id, "local")
+        else:
+            engine = None
+            profile_id = binding.get("persona_profile_id")
+            if profile_id:
+                try:
+                    profile = await get_persona_client().get_profile(profile_id)
+                except Exception:
+                    profile = None
+                engine = (profile or {}).get("engine")
+            if engine not in PERSONA_ENGINES:
+                engine = default_persona_engine(binding.get("platform"))
+            result = await set_account_browser_engine(account_id, engine)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"切换账号浏览器后端失败: {e}")
+        raise HTTPException(
+            status_code=502, detail=f"切换失败（Persona 服务可能未启动）: {e}"
+        )
+
+    result["backend"] = result.get("browser_backend")
+    result["requested_backend"] = backend
+    return {"success": True, "data": result}
+
+
 @router.post("/{account_id}/browser/start")
 async def start_account_browser(account_id: str, request: _BrowserActionRequest):
     """
@@ -1149,3 +1384,258 @@ async def stop_account_browser(account_id: str, force: bool = False):
     except Exception as e:
         logger.error(f"停止账号浏览器失败 {account_id}: {e}")
         raise HTTPException(status_code=500, detail=f"停止浏览器失败: {e}")
+
+
+_COOKIE_IMPORT_DOMAINS: Dict[str, str] = {
+    "douyin": ".douyin.com",
+    "xiaohongshu": ".xiaohongshu.com",
+    "bilibili": ".bilibili.com",
+    "channels": ".weixin.qq.com",
+    "tencent": ".weixin.qq.com",
+    "kuaishou": ".kuaishou.com",
+    "weibo": ".weibo.com",
+}
+
+
+def _parse_cookie_text_to_storage_state(cookie_text: str, platform: str) -> tuple[Dict[str, Any], Dict[str, str]]:
+    """
+    将粘贴的 Cookie 文本解析为 Playwright storage_state 结构。
+    支持三种格式：
+    1. 标准 HTTP Cookie 请求头（k=v; k2=v2）
+    2. Cookie-Editor 导出的 JSON 数组（[{"name": ..., "value": ..., "domain": ...}]）
+    3. Playwright storage_state JSON 对象（{"cookies": [...], "origins": [...]}）
+    """
+    raw = (cookie_text or "").strip()
+    if not raw:
+        raise ValueError("Cookie 内容不能为空")
+    if raw.lower().startswith("cookie:"):
+        raw = raw[7:].strip()
+
+    default_domain = _COOKIE_IMPORT_DOMAINS.get(platform, ".douyin.com")
+    cookies: list[Dict[str, Any]] = []
+    origins: list[Any] = []
+    kv_map: Dict[str, str] = {}
+
+    if raw.startswith("{") or raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"Cookie JSON 解析失败: {exc}") from exc
+
+        if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+            raw_list = parsed["cookies"]
+            if isinstance(parsed.get("origins"), list):
+                origins = parsed["origins"]
+        elif isinstance(parsed, list):
+            raw_list = parsed
+        else:
+            raise ValueError("不支持的 Cookie JSON 格式，需要数组或含 cookies 字段的对象")
+
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            cname = str(item.get("name") or "").strip()
+            cval = str(item.get("value") or "")
+            if not cname:
+                continue
+            domain = str(item.get("domain") or default_domain).strip() or default_domain
+            path = str(item.get("path") or "/").strip() or "/"
+            expires = item.get("expires")
+            if expires is None:
+                expires = item.get("expirationDate", -1)
+            try:
+                expires_num = float(expires) if expires is not None else -1
+            except Exception:
+                expires_num = -1
+            same_site_raw = str(item.get("sameSite") or "Lax").strip().lower()
+            same_site_map = {"strict": "Strict", "lax": "Lax", "none": "None", "no_restriction": "None"}
+            same_site = same_site_map.get(same_site_raw, "Lax")
+            cookies.append({
+                "name": cname,
+                "value": cval,
+                "domain": domain,
+                "path": path,
+                "expires": expires_num,
+                "httpOnly": bool(item.get("httpOnly", False)),
+                "secure": bool(item.get("secure", True)),
+                "sameSite": same_site,
+            })
+            kv_map[cname] = cval
+    else:
+        for seg in raw.split(";"):
+            part = seg.strip()
+            if not part or "=" not in part:
+                continue
+            cname, cval = part.split("=", 1)
+            cname = cname.strip()
+            cval = cval.strip()
+            if not cname:
+                continue
+            cookies.append({
+                "name": cname,
+                "value": cval,
+                "domain": default_domain,
+                "path": "/",
+                "expires": -1,
+                "httpOnly": False,
+                "secure": True,
+                "sameSite": "Lax",
+            })
+            kv_map[cname] = cval
+
+    if not cookies:
+        raise ValueError("未解析出任何有效的 Cookie 键值对")
+    return {"cookies": cookies, "origins": origins}, kv_map
+
+
+async def _fetch_profile_from_cookie(platform: str, kv_map: Dict[str, str]) -> Dict[str, Any]:
+    """使用导入的 Cookie 尝试获取平台真实昵称 / UID / 头像（绝不打印 Cookie 内容）。"""
+    import httpx
+
+    cookie_header = "; ".join(f"{k}={v}" for k, v in kv_map.items())
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    profile: Dict[str, Any] = {}
+
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            if platform == "douyin":
+                # 1) 优先创作者中心用户信息接口
+                try:
+                    resp = await client.get(
+                        "https://creator.douyin.com/web/api/media/user/info/",
+                        headers={
+                            "Cookie": cookie_header,
+                            "User-Agent": ua,
+                            "Referer": "https://creator.douyin.com/",
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        user = data.get("user") or data.get("user_profile") or data.get("data") or {}
+                        if isinstance(user, dict):
+                            nickname = user.get("nickname") or user.get("screen_name") or user.get("name")
+                            uid = user.get("uid") or user.get("id") or user.get("short_id") or user.get("unique_id")
+                            avatar = ""
+                            for av_key in ("avatar_larger", "avatar_medium", "avatar_thumb"):
+                                av_obj = user.get(av_key)
+                                if isinstance(av_obj, dict) and av_obj.get("url_list"):
+                                    avatar = str(av_obj["url_list"][0])
+                                    break
+                            if not avatar and isinstance(user.get("avatar"), str):
+                                avatar = user["avatar"]
+                            if nickname:
+                                profile["name"] = str(nickname).strip()
+                            if uid:
+                                profile["user_id"] = str(uid).strip()
+                            if avatar:
+                                profile["avatar"] = avatar
+                except Exception:
+                    pass
+
+                # 2) 后备：抖音 Passport 账号信息接口
+                if not profile.get("name") or not profile.get("user_id"):
+                    try:
+                        resp = await client.get(
+                            "https://www.douyin.com/passport/web/account/info/",
+                            headers={
+                                "Cookie": cookie_header,
+                                "User-Agent": ua,
+                                "Referer": "https://www.douyin.com/",
+                            },
+                        )
+                        if resp.status_code == 200:
+                            payload = resp.json()
+                            data = payload.get("data") if isinstance(payload, dict) else {}
+                            if isinstance(data, dict) and (data.get("user_id_str") or data.get("user_id") or data.get("screen_name")):
+                                if not profile.get("name") and data.get("screen_name"):
+                                    profile["name"] = str(data["screen_name"]).strip()
+                                if not profile.get("user_id"):
+                                    uid = data.get("user_id_str") or data.get("user_id")
+                                    if uid:
+                                        profile["user_id"] = str(uid).strip()
+                                if not profile.get("avatar") and data.get("avatar_url"):
+                                    profile["avatar"] = str(data["avatar_url"]).strip()
+                    except Exception:
+                        pass
+
+            elif platform == "bilibili":
+                resp = await client.get(
+                    "https://api.bilibili.com/x/web-interface/nav",
+                    headers={"Cookie": cookie_header, "User-Agent": ua, "Referer": "https://www.bilibili.com/"},
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    data = payload.get("data") if isinstance(payload, dict) else {}
+                    if isinstance(data, dict) and data.get("isLogin"):
+                        if data.get("uname"):
+                            profile["name"] = str(data["uname"]).strip()
+                        if data.get("mid"):
+                            profile["user_id"] = str(data["mid"]).strip()
+                        if data.get("face"):
+                            profile["avatar"] = str(data["face"]).strip()
+    except Exception:
+        pass
+
+    return profile
+
+
+@router.post("/import-cookie", summary="通过 Cookie 导入账号")
+async def import_account_by_cookie(payload: Dict[str, Any] = Body(...)):
+    """
+    通过粘贴浏览器 Cookie（HTTP Header 字符串、Cookie-Editor JSON 或 Playwright storage_state）
+    导入账号到当前工作空间的账号管理列表。
+    """
+    import uuid
+
+    platform_raw = str(payload.get("platform") or "douyin").strip().lower()
+    if platform_raw not in _COOKIE_IMPORT_DOMAINS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"不支持的平台: {platform_raw}，支持: {', '.join(_COOKIE_IMPORT_DOMAINS.keys())}",
+        )
+    normalized_platform = "channels" if platform_raw == "tencent" else platform_raw
+    cookie_text = str(payload.get("cookie_text") or "").strip()
+    if not cookie_text:
+        raise HTTPException(status_code=422, detail="请粘贴 Cookie 内容")
+
+    custom_name = str(payload.get("name") or "").strip()
+    remark = str(payload.get("remark") or "").strip()
+
+    try:
+        storage_state, kv_map = _parse_cookie_text_to_storage_state(cookie_text, normalized_platform)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    profile = await _fetch_profile_from_cookie(normalized_platform, kv_map)
+    resolved_name = custom_name or profile.get("name") or f"{normalized_platform}账号"
+    resolved_uid = profile.get("user_id") or f"cookie_{uuid.uuid4().hex[:10]}"
+    account_id = f"{normalized_platform}_{uuid.uuid4().hex[:10]}"
+
+    account_details: Dict[str, Any] = {
+        "id": account_id,
+        "account_id": account_id,
+        "user_id": resolved_uid,
+        "name": resolved_name,
+        "original_name": profile.get("name") or resolved_name,
+        "avatar": profile.get("avatar") or "",
+        "note": remark or "-",
+        "cookie": storage_state,
+        "status": "valid",
+    }
+
+    try:
+        cookie_manager.add_account(normalized_platform, account_details)
+    except Exception as exc:
+        logger.error(f"Cookie 导入账号失败 ({normalized_platform}): {exc}")
+        raise HTTPException(status_code=500, detail=f"导入账号失败: {exc}")
+
+    return {
+        "status": "success",
+        "data": {
+            "platform": normalized_platform,
+            "name": account_details.get("name") or resolved_name,
+            "verified": bool(profile.get("name") or profile.get("user_id")),
+            "cookie_count": len(storage_state["cookies"]),
+        },
+        "message": f"账号「{account_details.get('name') or resolved_name}」已导入（共 {len(storage_state['cookies'])} 条 Cookie）",
+    }

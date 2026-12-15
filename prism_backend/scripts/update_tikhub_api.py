@@ -92,11 +92,17 @@ ENDPOINT_RULES: Dict[str, Dict[str, Any]] = {
         "method": "GET",
         "params": {"url": ["url"]},
     },
+    "channels_channel_id_to_username": {
+        "match": [["wechat_channels"], ["fetch_channel_id_to_username"]],
+        "exclude": [],
+        "method": "POST",
+        "params": {"channel_id": ["channel_id"], "raw": ["raw"]},
+    },
     "channels_user_videos": {
         "match": [["wechat_channels"], ["fetch_user_videos", "fetch_home_page", "fetch_home"]],
         "exclude": ["detail", "comment", "info", "search", "collection"],
         "method": "POST",
-        "params": {"username": ["username", "user_name"], "last_buffer": ["last_buffer", "lastBuffer"]},
+        "params": {"username": ["username", "user_name"], "last_buffer": ["last_buffer", "lastBuffer"], "raw": ["raw"]},
     },
     "channels_channel_info": {
         "match": [["wechat_channels"], ["fetch_channel_info"]],
@@ -109,6 +115,63 @@ ENDPOINT_RULES: Dict[str, Dict[str, Any]] = {
         "exclude": [],
         "method": "POST",
         "params": {"object_id": ["object_id", "id"], "export_id": ["export_id", "exportId"]},
+    },
+    "wechat_channels_user_profile": {
+        "match": [["wechat_channels", "wechat_channels_v2"], ["fetch_user_profile", "fetch_profile"]],
+        "exclude": ["video", "detail", "comment", "search"],
+        "method": "POST",
+        "params": {"username": ["username", "user_name"], "raw": ["raw"]},
+    },
+    "weibo_user_info": {
+        "match": [["weibo"], ["fetch_user_info"]],
+        "exclude": ["posts", "video", "comment", "search", "hot"],
+        "method": "GET",
+        "params": {"uid": ["uid", "user_id"], "custom": ["custom"]},
+    },
+    "weibo_user_posts": {
+        "match": [["weibo"], ["fetch_user_posts"]],
+        "exclude": ["comment", "detail", "search"],
+        "method": "GET",
+        "params": {
+            "uid": ["uid", "user_id"],
+            "page": ["page"],
+            "feature": ["feature"],
+            "since_id": ["since_id", "sinceId"],
+        },
+    },
+    "weibo_user_videos": {
+        "match": [["weibo"], ["fetch_user_video_list", "fetch_user_videos"]],
+        "exclude": ["comment", "detail", "search"],
+        "method": "GET",
+        "params": {"uid": ["uid", "user_id"], "cursor": ["cursor"]},
+    },
+    "wechat_mp_account_profile": {
+        "match": [["wechat_mp", "wechat_media", "wechat-media"], ["fetch_account_profile"]],
+        "exclude": ["articles", "article", "comment"],
+        "method": "POST",
+        "params": {"username": ["username", "user_name"], "raw": ["raw"]},
+    },
+    "wechat_mp_account_articles": {
+        "match": [["wechat_mp", "wechat_media", "wechat-media"], ["fetch_account_articles"]],
+        "exclude": ["detail", "comment", "stats"],
+        "method": "POST",
+        "params": {
+            "username": ["username", "user_name"],
+            "offset": ["offset"],
+            "raw": ["raw"],
+        },
+    },
+    "wechat_mp_article_detail": {
+        "match": [["wechat_mp", "wechat_media", "wechat-media"], ["fetch_article_detail"]],
+        "exclude": ["comment", "stats"],
+        "method": "POST",
+        "params": {"url": ["url"], "raw": ["raw"]},
+    },
+    "wechat_mp_article_stats": {
+        "match": [["wechat_mp", "wechat_media", "wechat-media"], ["fetch_article_stats"]],
+        "exclude": ["comment", "detail"],
+        "method": "POST",
+        "params": {"url": ["url"], "raw": ["raw"]},
     },
     "health_check": {
         "match": [["health"], ["check"]],

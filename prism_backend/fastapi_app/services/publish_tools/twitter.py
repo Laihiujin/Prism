@@ -3,7 +3,7 @@
 推特是「文字 + 可选媒体」的图文/视频一体平台，与其它视频平台不同：
 - 无网页 cookie，账号标识 = xurl 的 app 名（或 `app@handle`）
 - 发布 = `xurl media upload`（可选）+ `xurl post`
-- 正文 = title + description + 话题(#tag)，超 280 字由客户端截断
+- 正文 = title + description + 话题(#tag)，超过 280 个 Unicode 字符直接报错，不截断
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict
 
 from ._base import (
-    ToolSpec, check_params, clean_tags, display_name, login_params,
+    ToolSpec, check_params, clean_tags, display_name, login_params, reject_unknown_params,
 )
 
 
@@ -24,8 +24,8 @@ def _publish_params() -> Dict[str, Any]:
         "type": "object",
         "properties": {
             "account_file": {"type": "string", "description": "xurl app 名（或 app@handle）；需先在终端 `xurl auth oauth2 --app <app>` 登录"},
-            "title": {"type": "string", "description": "推文正文/标题", "default": ""},
-            "description": {"type": "string", "description": "推文正文补充（与 title 拼接）", "default": ""},
+            "title": {"type": "string", "description": "推文正文的第一段。与 description、tags 用空行拼成一条推文；合计超过 280 字直接报错，不截断", "default": ""},
+            "description": {"type": "string", "description": "接在标题后的正文。没有独立简介位；与 title、tags 拼成一条推文", "default": ""},
             "tags": {"type": "array", "items": {"type": "string"}, "description": "话题标签列表（自动加 #）", "default": []},
             "file_path": {"type": "string", "description": "本地媒体文件绝对路径（图片/视频/GIF，可选；不填则纯文字推文）", "default": ""},
         },
@@ -35,6 +35,7 @@ def _publish_params() -> Dict[str, Any]:
 
 def _publish_handler() -> Callable[..., Any]:
     async def handler(**kwargs: Any) -> Dict[str, Any]:
+        reject_unknown_params(kwargs, _publish_params()["properties"], "publish_to_twitter")
         account_file = str(kwargs.get("account_file") or "").strip()
         if not account_file:
             raise ValueError("account_file 必填（xurl app 名）")

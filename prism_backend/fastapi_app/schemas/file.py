@@ -21,6 +21,8 @@ class FileBase(BaseModel):
     video_height: Optional[int] = None
     aspect_ratio: Optional[str] = None
     orientation: Optional[str] = None
+    # 素材用途：image（图文图片）/ cover（视频封面）；视频为 None
+    kind: Optional[str] = None
 
 
 class FileCreate(FileBase):

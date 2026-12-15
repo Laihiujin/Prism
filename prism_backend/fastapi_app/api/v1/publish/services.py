@@ -23,6 +23,8 @@ from fastapi_app.core.timezone_utils import now_beijing_naive, to_beijing
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent))
 
 from myUtils.preset_manager import PresetManager
+from fastapi_app.api.v1.publish.material_presets import merge_preset_settings
+from fastapi_app.schemas.publish import explicit_description
 from myUtils.cookie_manager import cookie_manager
 from myUtils.platform_metadata_adapter import format_metadata_for_platform, PLATFORM_CONFIGS
 from fastapi_app.core.logger import logger
@@ -747,7 +749,7 @@ class PublishService:
                     if hasattr(item_config, 'title'):
                         # Pydantic 模型
                         final_title = item_config.title if item_config.title else (title or stored_title or Path(file_record['file_path']).stem)
-                        final_desc = item_config.description if item_config.description is not None else (description or stored_desc or "")
+                        final_desc = item_config.description if item_config.description is not None else explicit_description(description, stored_desc)
                         final_topics = item_config.topics if item_config.topics is not None else (topics or stored_tags or [])
                         final_cover = item_config.cover_path if item_config.cover_path else (cover_path or stored_cover or "")
                         platform_titles = getattr(item_config, "platform_titles", None)
@@ -756,7 +758,7 @@ class PublishService:
                     else:
                         # 字典格式
                         final_title = item_config.get('title') if item_config.get('title') else (title or stored_title or Path(file_record['file_path']).stem)
-                        final_desc = item_config.get('description') if item_config.get('description') is not None else (description or stored_desc or "")
+                        final_desc = item_config.get('description') if item_config.get('description') is not None else explicit_description(description, stored_desc)
                         final_topics = item_config.get('topics') if item_config.get('topics') is not None else (topics or stored_tags or [])
                         final_cover = item_config.get('cover_path') if item_config.get('cover_path') else (cover_path or stored_cover or "")
                         platform_titles = item_config.get("platform_titles")
@@ -764,7 +766,7 @@ class PublishService:
                         platform_topics = item_config.get("platform_topics")
                 else:
                     final_title = title or stored_title or Path(file_record['file_path']).stem
-                    final_desc = description or stored_desc or ""
+                    final_desc = explicit_description(description, stored_desc)
                     final_topics = topics or stored_tags or []
                     final_cover = cover_path or stored_cover or ""
 
@@ -855,7 +857,9 @@ class PublishService:
                     final_title = material_preset["title"]
                     final_desc = material_preset["description"]
                     final_topics = material_preset["topics"]
-                    final_cover = material_preset["cover"]
+                    # 预设没指定封面时保留素材默认/封面库封面，不要清空
+                    if material_preset["cover"]:
+                        final_cover = material_preset["cover"]
                     task_tag_group_idx = None
 
                 # 🆕 使用平台适配器格式化元数据
@@ -891,6 +895,18 @@ class PublishService:
                 item_miniprogram_title = _item_value(item_config, "miniprogram_title")
                 final_miniprogram_title = item_miniprogram_title if item_miniprogram_title is not None else miniprogram_title
 
+                # 抖音定稿标题：多行 / 含 # 在建任务时就报错（长度已由 format_metadata_for_platform 拒绝超限）
+                if int(platform) == 3:
+                    from myUtils.douyin_title import validate_douyin_title
+                    validate_douyin_title(formatted_metadata.get("title", final_title))
+
+                # AI 声明守卫：与专用工具同一规则，批量 / 预设入口不能绕过素材的 AI 标记
+                from fastapi_app.services.publish_declaration_guard import enforce_batch_ai_declaration
+                final_declaration, task_platform_settings, declaration_info = enforce_batch_ai_declaration(
+                    platform, file_id, final_declaration,
+                    merge_preset_settings(platform_settings, platform, material_preset),
+                )
+
                 # 创建任务数据，使用格式化后的元数据
                 task_data = {
                     "batch_id": batch_id,
@@ -911,7 +927,8 @@ class PublishService:
                     "random_cover": bool(final_random_cover),
                     "miniprogram_link": final_miniprogram_link,
                     "miniprogram_title": final_miniprogram_title,
-                    "platform_settings": platform_settings or {},
+                    "platform_settings": task_platform_settings,
+                    "declaration_source": declaration_info,
                     # 🆕 AI 多组标签/话题：记录本任务实际使用的组索引（1 起；None=未用多组）
                     "ai_tag_group_index": task_tag_group_idx,
                 }
@@ -921,6 +938,13 @@ class PublishService:
                 # 🔒 增强防重复检查：双重检查机制
                 # 检查1: pending/running任务（防止重复提交）
                 # 检查2: 已成功发布任务（防止重复发布）
+                # 系统设置里开启"允许二次发布"（测试用）时，只跳过检查2
+                try:
+                    from fastapi_app.services import publish_settings as _publish_settings
+
+                    _allow_republish = _publish_settings.allow_republish()
+                except Exception:
+                    _allow_republish = False
                 if not allow_duplicate_publish:
                     try:
                         cursor = db.cursor()
@@ -960,8 +984,8 @@ class PublishService:
                             })
                             continue  # 跳过此任务
 
-                        # 检查2: 已成功发布任务（可配置时间窗口）
-                        if dedup_window_days > 0:
+                        # 检查2: 已成功发布任务（可配置时间窗口）；开启"允许二次发布"时跳过
+                        if dedup_window_days > 0 and not _allow_republish:
                             cursor.execute(
                                 f"""
                                 SELECT celery_task_id, completed_at, created_at
@@ -1252,16 +1276,32 @@ class PublishService:
         if not preset:
             raise NotFoundException(f"Preset not found: ID {preset_id}")
 
+        raw_platform = preset.get('platform')
+        if raw_platform is None:
+            raw_platform = preset.get('platforms')
+        platform_list = self._parse_json_list(raw_platform)
+
+        # 预设里有、但本入口不会转发的设置：直接拒绝，不静默丢掉（先校验，再计使用次数）
+        if len(platform_list) > 1:
+            raise BadRequestException(
+                f"预设 {preset_id} 含多个平台 {platform_list}，use_preset 只会发第一个平台，已拒绝；"
+                "请按平台分别用 /publish/batch 发布")
+        schedule_flag = preset.get('schedule_enabled', preset.get('scheduleEnabled'))
+        if str(schedule_flag).strip().lower() in ("1", "true", "yes", "on"):
+            raise BadRequestException(
+                f"预设 {preset_id} 开启了定时（{preset.get('schedule_date') or ''} {preset.get('time_point') or ''}），"
+                "use_preset 不会按预设定时，已拒绝；请用 /publish/batch 显式传 scheduled_time")
+        allowed_overrides = {"title", "accounts"}
+        unknown_overrides = sorted(set(override_data or {}) - allowed_overrides)
+        if unknown_overrides:
+            raise BadRequestException(f"use_preset 不支持覆盖 {unknown_overrides}；可覆盖：{sorted(allowed_overrides)}")
+
         await loop.run_in_executor(
             self.executor,
             self.preset_manager.increment_usage,
             preset_id
         )
 
-        raw_platform = preset.get('platform')
-        if raw_platform is None:
-            raw_platform = preset.get('platforms')
-        platform_list = self._parse_json_list(raw_platform)
         platform_candidate = platform_list[0] if platform_list else None
 
         platform_code = None

@@ -1,10 +1,11 @@
 """
 OTP验证码路由（FastAPI版）
 """
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
 from pydantic import BaseModel, Field
 from typing import Optional
 import sys
+import asyncio
 from pathlib import Path
 from loguru import logger
 
@@ -16,6 +17,15 @@ from platforms.verification import verification_manager
 router = APIRouter(prefix="/verification", tags=["验证码"])
 
 
+@router.post('/callback',summary='Authenticated gateway verification-code forwarding')
+async def verification_callback(request: Request):
+    from fastapi_app.services.verification_callback import authorize,submit_callback
+    authorize(request.headers.get('authorization'))
+    try:payload=await request.json()
+    except Exception:raise HTTPException(400,'无效的验证码回调')
+    return await submit_callback(payload,verification_manager)
+
+
 class SubmitCodeRequest(BaseModel):
     """提交验证码请求"""
     account_id: str
@@ -23,18 +33,15 @@ class SubmitCodeRequest(BaseModel):
 
 
 @router.get("/otp-events")
-async def pending_verification_events():
+async def pending_verification_events(background_tasks: BackgroundTasks):
     try:
-        return {"events": verification_manager.get_pending_events()}
+        events = await asyncio.to_thread(verification_manager.get_pending_events)
+        if events:
+            from fastapi_app.services.feishu_project import prism_route_verification_events
+            background_tasks.add_task(prism_route_verification_events, send=True)
+        return {"events": events}
     except Exception:
         raise HTTPException(status_code=503, detail="验证码回传服务暂不可用")
-
-
-@router.get("/otp-events")
-async def pending_verification_events():
-    return {"events": verification_manager.get_pending_events()}
-
-
 
 
 @router.post("/submit-code")

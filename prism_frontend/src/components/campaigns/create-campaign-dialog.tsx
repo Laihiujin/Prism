@@ -13,8 +13,10 @@ import { Separator } from "@/components/ui/separator"
 import { Calendar } from "@/components/ui/calendar"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { format, addDays } from "date-fns"
-import { Calendar as CalendarIcon, Loader2, Check, ChevronRight, ChevronLeft, Video, User } from "lucide-react"
+import { Calendar as CalendarIcon, Loader2, Check, ChevronRight, ChevronLeft, Video, ImageIcon, User } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { toFileUrl } from "@/lib/file-url"
+import { ensureVideoFirstFrame } from "@/lib/video-thumbnail"
 import { useToast } from "@/components/ui/use-toast"
 
 // Types
@@ -77,6 +79,17 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
     // Data
     const [accounts, setAccounts] = useState<Account[]>([])
     const [materials, setMaterials] = useState<Material[]>([])
+    const [firstFrames, setFirstFrames] = useState<Record<string, string>>({})
+
+    // 视频素材用首帧做缩略图（没有封面时也能看到画面）
+    useEffect(() => {
+        for (const item of materials) {
+            if (item.type !== "video" || item.cover_url) continue
+            void ensureVideoFirstFrame(item.id).then((url) => {
+                if (url) setFirstFrames((prev) => (prev[item.id] ? prev : { ...prev, [item.id]: url }))
+            })
+        }
+    }, [materials])
 
     // Fetch Data
     useEffect(() => {
@@ -96,6 +109,8 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
             fetchAccounts()
             fetchMaterials()
         }
+    // 仅在打开弹窗时拉取；fetch 函数每次渲染重建，作为依赖会导致重复请求。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [open])
 
     const fetchAccounts = async () => {
@@ -121,7 +136,7 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
                 id: String(m.id),
                 filename: m.filename,
                 url: m.file_path,
-                type: 'video',
+                type: /\.(jpe?g|png|gif|webp|bmp|avif|heic|heif)$/i.test(m.filename || "") ? "image" : "video",
                 cover_url: m.cover_image
             }))
             console.log('Fetched materials:', mappedMaterials.length, mappedMaterials)
@@ -412,7 +427,9 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
                                 </div>
                                 <ScrollArea className="h-[400px] border border-border rounded-md p-4">
                                     <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                                        {materials.map(m => (
+                                        {materials.map(m => {
+                                            const src = toFileUrl(m.cover_url) || (m.type === "image" ? toFileUrl(m.url) : firstFrames[m.id] || "")
+                                            return (
                                             <div
                                                 key={m.id}
                                                 className={cn(
@@ -421,11 +438,11 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
                                                 )}
                                                 onClick={() => toggleMaterial(m.id)}
                                             >
-                                                {m.cover_url ? (
-                                                    <img src={m.cover_url} className="w-full h-full object-cover" />
+                                                {src ? (
+                                                    <img src={src} className="w-full h-full object-cover" alt={m.filename} />
                                                 ) : (
                                                     <div className="w-full h-full bg-muted flex items-center justify-center">
-                                                        <Video className="w-8 h-8 text-muted-foreground" />
+                                                        {m.type === "image" ? <ImageIcon className="w-8 h-8 text-muted-foreground" /> : <Video className="w-8 h-8 text-muted-foreground" />}
                                                     </div>
                                                 )}
                                                 <div className="absolute inset-0 bg-card/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
@@ -435,7 +452,8 @@ export function CreateCampaignDialog({ open, onOpenChange, onSuccess }: CreateCa
                                                     {m.filename}
                                                 </div>
                                             </div>
-                                        ))}
+                                            )
+                                        })}
                                     </div>
                                 </ScrollArea>
                             </div>

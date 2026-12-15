@@ -1,0 +1,24 @@
+# Optional overlay. Not loaded by the current running prism-docker-dev stack.
+# Enable later (requires recreate of affected services to take effect).
+# This file alone does not change running containers.
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  redis:
+    logging: *default-logging
+  backend:
+    logging: *default-logging
+  worker:
+    logging: *default-logging
+  celery:
+    logging: *default-logging
+  frontend:
+    logging: *default-logging
+  hermes-dashboard:
+    logging: *default-logging
+  hermes-webui:
+    logging: *default-logging

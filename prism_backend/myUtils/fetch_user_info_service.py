@@ -55,6 +55,11 @@ PLATFORM_CONFIGS = {
             'avatar': ['.home-head img', 'div.home-head img'],
             # B站的user_id从cookie的DedeUserID提取，不从页面抓取
         }
+    },
+    'weibo': {
+        # 微博资料同步优先走 TikHub（见 _sync_weibo_account_info），
+        # 这里保留配置以便 Worker 侧后续接入 DOM 抓取。
+        'url': 'https://weibo.com/',
     }
 }
 
@@ -149,6 +154,127 @@ def _extract_from_cookie_file(platform: str, cookie_path: Path) -> dict | None:
     return None
 
 
+def _parse_weibo_profile_payload(payload: Any) -> dict:
+    """容错解析 TikHub 微博用户信息响应（兼容 data 包裹 / 直接数据对象）。"""
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    if isinstance(data, dict):
+        for key in ("user", "user_info", "profile"):
+            nested = data.get(key)
+            if isinstance(nested, dict):
+                data = nested
+                break
+    if not isinstance(data, dict):
+        return {}
+    uid = data.get("uid") or data.get("id") or data.get("idstr") or data.get("user_id")
+    nickname = data.get("nickname") or data.get("screen_name") or data.get("name")
+    avatar = (
+        data.get("avatar")
+        or data.get("avatar_large")
+        or data.get("profile_image_url")
+        or data.get("avatar_hd")
+    )
+    info: dict = {}
+    if uid:
+        info["user_id"] = str(uid)
+    if nickname:
+        info["name"] = str(nickname)
+    if avatar:
+        info["avatar"] = str(avatar)
+    return info
+
+
+def _normalize_weibo_profile(profile: Any) -> dict:
+    """统一微博资料键名：TikHub parse_weibo_user_info 返回 uid/nickname，
+    本地后备解析返回 user_id/name；这里统一成 user_id/name/avatar。"""
+    if not isinstance(profile, dict):
+        return {}
+    uid = profile.get("user_id") or profile.get("uid") or profile.get("id") or profile.get("idstr")
+    name = profile.get("name") or profile.get("nickname") or profile.get("screen_name")
+    avatar = (
+        profile.get("avatar")
+        or profile.get("avatar_large")
+        or profile.get("profile_image_url")
+    )
+    info: dict = {}
+    if uid:
+        info["user_id"] = str(uid)
+    if name:
+        info["name"] = str(name)
+    if avatar:
+        info["avatar"] = str(avatar)
+    return info
+
+
+async def _sync_weibo_account_info(account: dict, cookie_path: Path) -> str:
+    """微博账号资料同步：优先 TikHub fetch_weibo_user_info(uid)。
+
+    返回 "updated" / "failed" / "skipped"。无 TikHub key、客户端不支持该方法或无 uid 时
+    跳过（skipped），任何异常都不能让整批同步失败。
+    """
+    account_id = account.get("account_id")
+    try:
+        info = _extract_from_cookie_file("weibo", cookie_path) or {}
+        uid = str(account.get("user_id") or info.get("user_id") or "").strip()
+
+        try:
+            from myUtils.tikhub_client import get_tikhub_client
+
+            client = get_tikhub_client()
+        except Exception:
+            client = None
+        if client is None or not uid or not callable(getattr(client, "fetch_weibo_user_info", None)):
+            logger.info(f"[UserInfoFetch] 微博跳过资料同步（无 TikHub key/接口或无 uid）: {account_id}")
+            return "skipped"
+
+        try:
+            async with client as tikhub:
+                payload = await tikhub.fetch_weibo_user_info(uid)
+            parser = getattr(client, "parse_weibo_user_info", None)
+            profile = parser(payload) if callable(parser) else _parse_weibo_profile_payload(payload)
+            profile = _normalize_weibo_profile(profile)
+        except Exception as exc:
+            logger.warning(f"[UserInfoFetch] 微博 TikHub 拉取失败 {account_id}: {exc}")
+            return "failed"
+
+        if not isinstance(profile, dict) or not profile:
+            logger.warning(f"[UserInfoFetch] 微博 TikHub 返回空资料 {account_id}: uid={uid}")
+            return "failed"
+
+        merged = dict(info)
+        merged["user_id"] = str(profile.get("user_id") or uid)
+        if profile.get("name"):
+            merged["name"] = str(profile["name"])
+        if profile.get("avatar"):
+            merged["avatar"] = str(profile["avatar"])
+
+        # 写回 cookie 文件的 user_info（保留 cookies/origins 等结构）
+        with open(cookie_path, "r", encoding="utf-8") as fp:
+            cookie_data = json.load(fp)
+        if not isinstance(cookie_data, dict):
+            cookie_data = {}
+        user_info = cookie_data.get("user_info")
+        user_info = dict(user_info) if isinstance(user_info, dict) else {}
+        if merged.get("name"):
+            user_info["name"] = merged["name"]
+        if merged.get("avatar"):
+            user_info["avatar"] = merged["avatar"]
+        if merged.get("user_id"):
+            user_info["user_id"] = merged["user_id"]
+            user_info.setdefault("uid", merged["user_id"])
+        cookie_data["user_info"] = user_info
+        with open(cookie_path, "w", encoding="utf-8") as fp:
+            json.dump(cookie_data, fp, ensure_ascii=False, indent=2)
+
+        updates = {key: merged[key] for key in ("name", "avatar", "user_id") if merged.get(key)}
+        if updates:
+            cookie_manager.update_account(account_id, **updates)
+        logger.info(f"[UserInfoFetch] 微博资料已同步: {account_id} name={merged.get('name')}")
+        return "updated"
+    except Exception as exc:
+        logger.warning(f"[UserInfoFetch] 微博资料同步失败 {account_id}: {exc}")
+        return "failed"
+
+
 async def fetch_all_user_info():
     """抓取所有账号的用户信息 - 用于API调用"""
     logger.info("="*70)
@@ -177,6 +303,14 @@ async def fetch_all_user_info():
         if not cookie_path.exists():
             logger.warning(f"跳过: 文件不存在 - {cookie_file}")
             stats['skipped'] += 1
+            continue
+
+        # 微博：资料同步优先 TikHub（需要 user_id/uid）；无 key/无 uid 跳过，
+        # 失败只计入 failed，不能让整批同步中断。
+        if platform == "weibo":
+            outcome = await _sync_weibo_account_info(account, cookie_path)
+            stats[outcome if outcome in stats else "failed"] += 1
+            await asyncio.sleep(2)
             continue
 
         # 1) 先从 cookie 文件尽力提取（很多平台 cookie 里不含昵称/头像）

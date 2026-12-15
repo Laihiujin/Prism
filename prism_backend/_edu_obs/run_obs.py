@@ -22,7 +22,7 @@ async def main():
         b = await p.chromium.launch(
             executable_path=CHROME,
             headless=False,
-            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+            args=["--disable-blink-features=AutomationControlled"],
         )
         ctx = await b.new_context(
             storage_state=str(ACCOUNT),

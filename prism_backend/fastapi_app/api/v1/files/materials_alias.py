@@ -19,10 +19,11 @@ router = APIRouter(prefix="/materials", tags=["素材管理"])
 async def list_materials_alias(
     status: Optional[str] = None,
     group: Optional[str] = None,
+    kind: Optional[str] = None,
     skip: int = 0,
     limit: int = 100,
     db=Depends(get_db),
     service: FileService = Depends(get_file_service)
 ):
     """获取素材列表（兼容 /api/materials）"""
-    return await list_files(status=status, group=group, skip=skip, limit=limit, db=db, service=service)
+    return await list_files(status=status, group=group, kind=kind, skip=skip, limit=limit, db=db, service=service)

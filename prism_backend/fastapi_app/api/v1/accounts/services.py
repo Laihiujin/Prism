@@ -55,7 +55,9 @@ class AccountService:
             # 过滤
             if platform:
                 accounts = [a for a in accounts if a['platform'] == platform]
-            if status:
+            # "all" / "*" 表示不按状态过滤：早期把 "all" 当字面值比较，
+            # 结果 a['status'] == 'all' 永远不成立，调用方会误以为账号库是空的。
+            if status and str(status).strip().lower() not in ("", "all", "*", "any"):
                 accounts = [a for a in accounts if a['status'] == status]
 
             total = len(accounts)

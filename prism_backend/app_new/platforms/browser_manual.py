@@ -22,8 +22,10 @@ class BrowserManualAdapter(PlatformAdapter):
         try:
             self.playwright = await async_playwright().start()
             self.browser, self.context, _, _ = await create_context_with_policy(
-                self.playwright, platform=self.platform, account_id=self.config.get("account_id"),
-                headless=self.config.get("headless", True), base_context_opts={"viewport": {"width": 1280, "height": 800}})
+                self.playwright, platform=self.platform, account_id=None,
+                headless=self.config.get("headless", True), force_ephemeral=True,
+                engine_override="chromium",
+                base_context_opts={"viewport": {"width": 1280, "height": 800}})
             self.page = await self.context.new_page()
             url = {"youtube": "https://studio.youtube.com", "tiktok": "https://www.tiktok.com/tiktokstudio", "bilibili": "https://passport.bilibili.com/login"}[self.platform]
             await self.page.goto(url, wait_until="domcontentloaded", timeout=60000)

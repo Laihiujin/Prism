@@ -18,11 +18,44 @@ Prism 用 patchright connect_over_cdp 连接，Platform Adapter 无感知。
 - PersonaProfileNotFound     Profile 在 Persona 侧丢失（需 repair/recreate 流程）
 - PersonaClientError         其他 API 失败（HTTP >=400 等）
 """
+import random
+import sys
 import httpx
+import json
 from typing import Any, Dict, Optional
+from urllib.parse import unquote, urlsplit
 from loguru import logger
 
 from fastapi_app.core.config import settings
+
+_HOST_OS = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
+_PROXY_TYPES = {"http": "HTTP", "https": "HTTPS", "socks5": "SOCKS5", "socks4": "SOCKS4"}
+
+
+def persona_proxy_payload(proxy: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    """把 Playwright 风格的 {"server": ...} 转成 Persona 存储的 {type, host, port, ...}。"""
+    if not proxy:
+        return None
+    if proxy.get("host"):
+        return dict(proxy)
+    server = str(proxy.get("server") or "")
+    if not server:
+        return None
+    parts = urlsplit(server if "://" in server else f"http://{server}")
+    return {
+        "type": _PROXY_TYPES.get(parts.scheme.lower(), "HTTP"),
+        "host": parts.hostname or "",
+        "port": str(parts.port or ""),
+        "user": proxy.get("username") or unquote(parts.username or ""),
+        "pass": proxy.get("password") or unquote(parts.password or ""),
+        "country": proxy.get("country") or "",
+    }
+
+
+def persona_proxy_changed(current: Optional[Dict[str, Any]], wanted: Optional[Dict[str, Any]]) -> bool:
+    fields = ("type", "host", "port", "user", "pass")
+    current, wanted = persona_proxy_payload(current) or {}, persona_proxy_payload(wanted) or {}
+    return any(str(current.get(f) or "") != str(wanted.get(f) or "") for f in fields)
 
 
 class PersonaUnavailableError(Exception):
@@ -38,6 +71,22 @@ class PersonaClientError(Exception):
 
 
 class PersonaClient:
+    @staticmethod
+    def dashboard_proxy(proxy: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The Persona REST schema is host/port/type, not Playwright's server."""
+        if not proxy:
+            return None
+        if proxy.get("host"):
+            return dict(proxy)
+        parsed = urlsplit(str(proxy.get("server") or ""))
+        if parsed.scheme not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname or not parsed.port:
+            raise PersonaClientError("代理必须提供有效的HTTP/SOCKS5 server endpoint")
+        return {"type": "SOCKS5" if parsed.scheme.startswith("socks") else "HTTP",
+            "host": parsed.hostname, "port": str(parsed.port),
+            "user": proxy.get("username") or unquote(parsed.username or ""),
+            "pass": proxy.get("password") or unquote(parsed.password or ""),
+            "country": proxy.get("country") or ""}
+
     def __init__(
         self,
         base_url: Optional[str] = None,
@@ -115,26 +164,35 @@ class PersonaClient:
         """创建 Persona Profile（name = profile_id）。
 
         profile_id 建议格式：<platform>_<account_id>，便于人工定位。
-        locale/timezone 由 Prism 账号环境配置传入；指纹生成逻辑完全交给 Persona。
+        不传 userAgent，留给 Persona 按引擎生成。seed 必须存下来，否则每次启动都会重新生成。
         """
         payload: Dict[str, Any] = {
             "name": profile_id,
             "engine": engine or settings.PERSONA_DEFAULT_ENGINE,
+            "os": _HOST_OS,
+            "locale": locale or "zh-CN",
+            "timezone": timezone_id or "Asia/Shanghai",
+            "seed": random.randint(1, 2**31 - 1),
         }
-        if proxy:
-            # Proxy 模型: {"server": "http://user:pass@host:port", "country": "US"}
-            payload["proxy"] = proxy
-        if country:
-            payload["country"] = country
-        if locale:
-            payload["locale"] = locale
-        if timezone_id:
-            payload["timezone_id"] = timezone_id
+        proxy_payload = self.dashboard_proxy(proxy)
+        if proxy_payload:
+            if country:
+                proxy_payload["country"] = country
+            payload["proxy"] = proxy_payload
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(f"{self.base_url}/api/profiles", json=payload)
+                # The dashboard CRUD endpoint merely persists supplied fields;
+                # name+engine alone creates an empty UA/incoherent identity.
+                # Delegate missing fingerprint generation to Persona's own
+                # tolerant importer, then set its launch engine explicitly.
+                resp = await client.post(f"{self.base_url}/api/profiles/import", json={"text": json.dumps(payload)})
                 if resp.status_code >= 400:
                     raise PersonaClientError(f"创建 Profile 失败: {resp.status_code} {resp.text[:200]}")
+            created = await self.get_profile_required(profile_id)
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.put(f"{self.base_url}/api/profiles/{created['id']}",
+                    json={**created, "engine": payload["engine"], "folder": "Prism"})
+                resp.raise_for_status()
                 return resp.json()
         except httpx.HTTPError as e:
             raise PersonaUnavailableError(f"Persona 连接失败（创建 Profile）: {e}")
@@ -149,25 +207,29 @@ class PersonaClient:
         locale: Optional[str] = None,
         timezone_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """更新 Persona Profile（如 rebind 后同步新 Proxy）。"""
+        """更新 Persona Profile（如 rebind 后同步新 Proxy）。
+
+        Persona 的 PUT 是整份覆盖，所以必须在现有 profile 上合并，否则指纹配置会被冲掉。
+        """
         profile = await self.get_profile_required(profile_id)
         pid = profile.get("id") or profile.get("name")
         payload: Dict[str, Any] = {}
         if proxy is not None:
-            payload["proxy"] = proxy
+            proxy_payload = self.dashboard_proxy(proxy) or {}
+            if proxy_payload and country is not None:
+                proxy_payload["country"] = country
+            payload["proxy"] = proxy_payload or None
         if engine:
             payload["engine"] = engine
-        if country is not None:
-            payload["country"] = country
         if locale is not None:
             payload["locale"] = locale
         if timezone_id is not None:
-            payload["timezone_id"] = timezone_id
+            payload["timezone"] = timezone_id
         if not payload:
             return profile
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.put(f"{self.base_url}/api/profiles/{pid}", json=payload)
+                resp = await client.put(f"{self.base_url}/api/profiles/{pid}", json={**profile, **payload})
                 if resp.status_code >= 400:
                     raise PersonaClientError(f"更新 Profile 失败: {resp.status_code} {resp.text[:200]}")
                 return resp.json()
@@ -238,7 +300,8 @@ class PersonaClient:
         profile = await self.get_profile_required(profile_id)
         pid = profile.get("id") or profile.get("name")
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            # Persona 端最多等 20 秒 DevTools 就绪，这里要等得比它久才能拿到真实错误。
+            async with httpx.AsyncClient(timeout=max(self.timeout, settings.PERSONA_LAUNCH_TIMEOUT)) as client:
                 resp = await client.post(
                     f"{self.base_url}/api/profiles/{pid}/attach",
                     json={"headless": headless},
@@ -278,7 +341,7 @@ class PersonaClient:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 resp = await client.post(
                     f"{self.base_url}/api/profiles/{pid}/cookies",
-                    json={"storage_state": storage_state, "clear": clear},
+                    json={"cookies": storage_state.get("cookies") or [], "clear": clear},
                 )
                 return resp.status_code < 400
         except httpx.HTTPError:

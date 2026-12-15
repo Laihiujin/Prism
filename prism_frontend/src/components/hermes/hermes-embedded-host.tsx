@@ -58,22 +58,53 @@ export function HermesEmbeddedHost({ active }: { active: boolean }) {
   const [booting, setBooting] = useState(false)
   const [startupError, setStartupError] = useState("")
 
+  // 默认设置 Hermes Dashboard 语言为简体中文（不覆盖用户手动切换后的选择）
+  useEffect(() => {
+    try {
+      if (!window.localStorage.getItem("hermes-locale")) {
+        window.localStorage.setItem("hermes-locale", "zh")
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }, [])
+
   useEffect(() => {
     let activeRequest = true
 
-    const applyRuntime = (runtime: HermesRuntime | null): boolean => {
+    const applyRuntime = async (runtime: HermesRuntime | null): Promise<boolean> => {
       const runtimeUrl = String(runtime?.dashboard_url || "").trim()
-      if (runtimeUrl) {
-        setDashboardUrl(runtimeUrl)
+      if (!runtime) return false
+      if (runtime.dashboard_running) {
+        const url = new URL(runtimeUrl || FALLBACK_DASHBOARD_URL)
+        const isLoopback = (host: string) => ["localhost", "127.0.0.1", "[::1]"].includes(host)
+        const localOnly = isLoopback(url.hostname) && !isLoopback(window.location.hostname)
+        if (localOnly) {
+          const route = await fetch("/hermes-dashboard/login", { cache: "no-store" }).catch(() => null)
+          if (!activeRequest) return true
+          if (route?.ok && route.headers.get("content-type")?.includes("text/html")) {
+            setReady(true)
+            setDashboardUrl("/hermes-dashboard/")
+            setStartupError("")
+            return true
+          }
+          setReady(false)
+          setStartupError("Hermes Dashboard 已运行，但当前只对宿主机开放。请在宿主机打开 Prism，或让管理员配置受认证的 Dashboard 访问地址。")
+        } else {
+          setReady(true)
+          setDashboardUrl(url.href)
+          setStartupError("")
+        }
+        // Running in another container; never try to launch a duplicate.
+        return true
       }
-
-      const installed = runtime?.agent_installed !== false && runtime?.official_dashboard_installed !== false
-      const running = installed && Boolean(runtime?.dashboard_running)
-      setReady(running)
-      if (!running && runtime && (!runtime.agent_installed || !runtime.official_dashboard_installed)) {
-        setStartupError("Hermes 尚未安装，请在开发者工具中下载。")
+      setReady(false)
+      if (runtime.agent_installed === false) {
+        setStartupError("未检测到可用的 Hermes CLI，请检查开发者工具。")
+      } else if (runtime.official_dashboard_installed === false) {
+        setStartupError("Hermes CLI 已安装，但未找到 Dashboard 组件。")
       }
-      return running
+      return false
     }
 
     const loadRuntimeStatus = async (baseUrl: string) => {
@@ -99,7 +130,7 @@ export function HermesEmbeddedHost({ active }: { active: boolean }) {
         if (!activeRequest) {
           return
         }
-        if (applyRuntime(currentRuntime)) {
+        if (await applyRuntime(currentRuntime)) {
           return
         }
         if (currentRuntime && (currentRuntime.agent_installed === false || currentRuntime.official_dashboard_installed === false)) return
@@ -121,7 +152,7 @@ export function HermesEmbeddedHost({ active }: { active: boolean }) {
           return
         }
 
-        if (applyRuntime(runtime)) {
+        if (await applyRuntime(runtime)) {
           return
         }
 
@@ -131,7 +162,7 @@ export function HermesEmbeddedHost({ active }: { active: boolean }) {
           }
           await new Promise((resolve) => setTimeout(resolve, 1000))
           const nextRuntime = await loadRuntimeStatus(baseUrl).catch(() => null)
-          if (applyRuntime(nextRuntime)) {
+          if (await applyRuntime(nextRuntime)) {
             return
           }
         }
@@ -141,7 +172,7 @@ export function HermesEmbeddedHost({ active }: { active: boolean }) {
         try {
           const baseUrl = await resolveRuntimeBackendBase().catch(() => API_ENDPOINTS.base)
           const runtime = await loadRuntimeStatus(baseUrl)
-          applyRuntime(runtime)
+          await applyRuntime(runtime)
         } catch {
           // The status panel below remains available even when the backend is offline.
         }

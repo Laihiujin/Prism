@@ -106,6 +106,9 @@ export async function GET(request: Request) {
         : (typeof record?.description === "string" ? (record.description as string) : undefined)
       const tags = parseTags(record?.ai_tags) ?? parseTags(record?.tags)
       const coverImage = typeof record?.cover_image === "string" ? (record.cover_image as string) : undefined
+      const kind = typeof record?.kind === "string" && (record.kind as string).trim()
+        ? (record.kind as string).trim()
+        : undefined
 
       return {
         id: String(id),
@@ -127,6 +130,7 @@ export async function GET(request: Request) {
         description,
         tags,
         cover_image: coverImage,
+        kind,
         duration: durationSeconds ? Math.round(durationSeconds) : undefined,
         video_width: videoWidth,
         video_height: videoHeight,

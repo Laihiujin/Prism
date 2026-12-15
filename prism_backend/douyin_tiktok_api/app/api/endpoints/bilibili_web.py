@@ -11,7 +11,7 @@ BilibiliWebCrawler = BilibiliWebCrawler()
 # 获取单个视频详情信息
 @router.get("/fetch_one_video", response_model=ResponseModel, summary="获取单个视频详情信息/Get single video data")
 async def fetch_one_video(request: Request,
-                          bv_id: str = Query(examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id")):
+                          bv_id: str = Query(openapi_examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id")):
     """
     # [中文]
     ### 用途:
@@ -49,8 +49,8 @@ async def fetch_one_video(request: Request,
 # 获取视频流地址
 @router.get("/fetch_video_playurl", response_model=ResponseModel, summary="获取视频流地址/Get video playurl")
 async def fetch_one_video(request: Request,
-                          bv_id: str = Query(examples={"example": {"value": "BV1y7411Q7Eq"}}, description="作品id/Video id"),
-                          cid:str = Query(examples={"example": {"value": "171776208"}}, description="作品cid/Video cid")):
+                          bv_id: str = Query(openapi_examples={"example": {"value": "BV1y7411Q7Eq"}}, description="作品id/Video id"),
+                          cid:str = Query(openapi_examples={"example": {"value": "171776208"}}, description="作品cid/Video cid")):
     """
     # [中文]
     ### 用途:
@@ -92,7 +92,7 @@ async def fetch_one_video(request: Request,
 @router.get("/fetch_user_post_videos", response_model=ResponseModel,
             summary="获取用户主页作品数据/Get user homepage video data")
 async def fetch_user_post_videos(request: Request,
-                                 uid: str = Query(examples={"example": {"value": "178360345"}}, description="用户UID"),
+                                 uid: str = Query(openapi_examples={"example": {"value": "178360345"}}, description="用户UID"),
                                  pn: int = Query(default=1, description="页码/Page number"),):
     """
     # [中文]
@@ -135,7 +135,7 @@ async def fetch_user_post_videos(request: Request,
 @router.get("/fetch_collect_folders", response_model=ResponseModel,
             summary="获取用户所有收藏夹信息/Get user collection folders")
 async def fetch_collect_folders(request: Request,
-                                uid: str = Query(examples={"example": {"value": "178360345"}}, description="用户UID")):
+                                uid: str = Query(openapi_examples={"example": {"value": "178360345"}}, description="用户UID")):
     """
     # [中文]
     ### 用途:
@@ -174,7 +174,7 @@ async def fetch_collect_folders(request: Request,
 @router.get("/fetch_user_collection_videos", response_model=ResponseModel,
             summary="获取指定收藏夹内视频数据/Gets video data from a collection folder")
 async def fetch_user_collection_videos(request: Request,
-                                       folder_id: str = Query(examples={"example": {"value": "1756059545"}},
+                                       folder_id: str = Query(openapi_examples={"example": {"value": "1756059545"}},
                                                               description="收藏夹id/collection folder id"),
                                        pn: int = Query(default=1, description="页码/Page number")
                                        ):
@@ -219,7 +219,7 @@ async def fetch_user_collection_videos(request: Request,
 @router.get("/fetch_user_profile", response_model=ResponseModel,
             summary="获取指定用户的信息/Get information of specified user")
 async def fetch_collect_folders(request: Request,
-                                uid: str = Query(examples={"example": {"value": "178360345"}}, description="用户UID")):
+                                uid: str = Query(openapi_examples={"example": {"value": "178360345"}}, description="用户UID")):
     """
     # [中文]
     ### 用途:
@@ -297,7 +297,7 @@ async def fetch_collect_folders(request: Request,
 @router.get("/fetch_video_comments", response_model=ResponseModel,
             summary="获取指定视频的评论/Get comments on the specified video")
 async def fetch_collect_folders(request: Request,
-                                bv_id: str = Query(examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id"),
+                                bv_id: str = Query(openapi_examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id"),
                                 pn: int = Query(default=1, description="页码/Page number")):
     """
     # [中文]
@@ -340,9 +340,9 @@ async def fetch_collect_folders(request: Request,
 @router.get("/fetch_comment_reply", response_model=ResponseModel,
             summary="获取视频下指定评论的回复/Get reply to the specified comment")
 async def fetch_collect_folders(request: Request,
-                                bv_id: str = Query(examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id"),
+                                bv_id: str = Query(openapi_examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id"),
                                 pn: int = Query(default=1, description="页码/Page number"),
-                                rpid: str = Query(examples={"example": {"value": "237109455120"}}, description="回复id/Reply id")):
+                                rpid: str = Query(openapi_examples={"example": {"value": "237109455120"}}, description="回复id/Reply id")):
     """
     # [中文]
     ### 用途:
@@ -387,8 +387,8 @@ async def fetch_collect_folders(request: Request,
 @router.get("/fetch_user_dynamic", response_model=ResponseModel,
             summary="获取指定用户动态/Get dynamic information of specified user")
 async def fetch_collect_folders(request: Request,
-                                uid: str = Query(examples={"example": {"value": "16015678"}}, description="用户UID"),
-                                offset: str = Query(default="", examples={"example": {"value": "953154282154098691"}},
+                                uid: str = Query(openapi_examples={"example": {"value": "16015678"}}, description="用户UID"),
+                                offset: str = Query(default="", openapi_examples={"example": {"value": "953154282154098691"}},
                                                     description="开始索引/offset")):
     """
     # [中文]
@@ -430,7 +430,7 @@ async def fetch_collect_folders(request: Request,
 # 获取视频实时弹幕
 @router.get("/fetch_video_danmaku", response_model=ResponseModel, summary="获取视频实时弹幕/Get Video Danmaku")
 async def fetch_one_video(request: Request,
-                          cid: str = Query(examples={"example": {"value": "1639235405"}}, description="作品cid/Video cid")):
+                          cid: str = Query(openapi_examples={"example": {"value": "1639235405"}}, description="作品cid/Video cid")):
     """
     # [中文]
     ### 用途:
@@ -469,7 +469,7 @@ async def fetch_one_video(request: Request,
 @router.get("/fetch_live_room_detail", response_model=ResponseModel,
             summary="获取指定直播间信息/Get information of specified live room")
 async def fetch_collect_folders(request: Request,
-                                room_id: str = Query(examples={"example": {"value": "22816111"}}, description="直播间ID/Live room ID")):
+                                room_id: str = Query(openapi_examples={"example": {"value": "22816111"}}, description="直播间ID/Live room ID")):
     """
     # [中文]
     ### 用途:
@@ -508,7 +508,7 @@ async def fetch_collect_folders(request: Request,
 @router.get("/fetch_live_videos", response_model=ResponseModel,
             summary="获取直播间视频流/Get live video data of specified room")
 async def fetch_collect_folders(request: Request,
-                                room_id: str = Query(examples={"example": {"value": "1815229528"}}, description="直播间ID/Live room ID")):
+                                room_id: str = Query(openapi_examples={"example": {"value": "1815229528"}}, description="直播间ID/Live room ID")):
     """
     # [中文]
     ### 用途:
@@ -547,7 +547,7 @@ async def fetch_collect_folders(request: Request,
 @router.get("/fetch_live_streamers", response_model=ResponseModel,
             summary="获取指定分区正在直播的主播/Get live streamers of specified live area")
 async def fetch_collect_folders(request: Request,
-                                area_id: str = Query(examples={"example": {"value": "9"}}, description="直播分区id/Live area ID"),
+                                area_id: str = Query(openapi_examples={"example": {"value": "9"}}, description="直播分区id/Live area ID"),
                                 pn: int = Query(default=1, description="页码/Page number")):
     """
     # [中文]
@@ -624,7 +624,7 @@ async def fetch_collect_folders(request: Request,):
 # 通过bv号获得视频aid号
 @router.get("/bv_to_aid", response_model=ResponseModel, summary="通过bv号获得视频aid号/Generate aid by bvid")
 async def fetch_one_video(request: Request,
-                          bv_id: str = Query(examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id")):
+                          bv_id: str = Query(openapi_examples={"example": {"value": "BV1M1421t7hT"}}, description="作品id/Video id")):
     """
     # [中文]
     ### 用途:
@@ -662,7 +662,7 @@ async def fetch_one_video(request: Request,
 # 通过bv号获得视频分p信息
 @router.get("/fetch_video_parts", response_model=ResponseModel, summary="通过bv号获得视频分p信息/Get Video Parts By bvid")
 async def fetch_one_video(request: Request,
-                          bv_id: str = Query(examples={"example": {"value": "BV1vf421i7hV"}}, description="作品id/Video id")):
+                          bv_id: str = Query(openapi_examples={"example": {"value": "BV1vf421i7hV"}}, description="作品id/Video id")):
     """
     # [中文]
     ### 用途:

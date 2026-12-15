@@ -191,13 +191,23 @@ export function PluginPanel({
 }) {
   const [loading, setLoading] = useState(true)
   const [plugins, setPlugins] = useState<PluginEntry[]>([])
+  const [loadError, setLoadError] = useState(false)
+  const [readOnly, setReadOnly] = useState(true)
   const [toggling, setToggling] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
-    const data = await apiGet<PluginPayload>(baseUrl, "hermes/plugins")
-    setPlugins(data?.plugins || [])
-    setLoading(false)
+    setLoadError(false)
+    try {
+      const data = await apiGet<PluginPayload>(baseUrl, "hermes/plugins")
+      if (!data || !Array.isArray(data.plugins)) throw new Error("Invalid Hermes plugin response")
+      setPlugins(data.plugins)
+      setReadOnly(data.read_only !== false)
+    } catch {
+      setLoadError(true)
+    } finally {
+      setLoading(false)
+    }
   }, [baseUrl])
 
   useEffect(() => {
@@ -207,7 +217,7 @@ export function PluginPanel({
   const toggle = useCallback(
     async (name: string, enabled: boolean) => {
       setToggling(name)
-      const ok = await apiPatch(baseUrl, `hermes/plugins/${encodeURIComponent(name)}`, { enabled })
+      const ok = await apiPatch(baseUrl, `hermes/plugins/${encodeURIComponent(name)}`, { enabled }).catch(() => false)
       setToggling(null)
       if (!ok) {
         toast({ variant: "destructive", title: "切换失败", description: `无法更新插件 "${name}"。` })
@@ -234,8 +244,12 @@ export function PluginPanel({
     )
   }
 
+  if (loadError) {
+    return <EmptyCard><p role="alert">无法读取 Hermes 插件配置</p><button type="button" className="mt-2 underline" onClick={() => void load()}>重试读取</button></EmptyCard>
+  }
+
   if (plugins.length === 0) {
-    return <EmptyCard>尚未配置插件</EmptyCard>
+    return <EmptyCard>当前 Hermes 配置未列出插件。下方的独立应用不属于 Hermes 运行时插件。</EmptyCard>
   }
 
   return (
@@ -276,7 +290,7 @@ export function PluginPanel({
                     {active ? "已启用" : "已停用"}
                     <Switch
                       checked={active}
-                      disabled={toggling === p.name}
+                      disabled={readOnly || toggling === p.name}
                       onCheckedChange={(checked) => void toggle(p.name, checked)}
                     />
                   </label>

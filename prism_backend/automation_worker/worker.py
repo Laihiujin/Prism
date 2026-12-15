@@ -19,7 +19,7 @@ import json
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from loguru import logger
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -183,6 +183,10 @@ if sys.platform == "win32":
 # 添加项目根目录到路径
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from utils.runtime_temp import ensure_project_temp
+_RUNTIME_TEMP_DIR = ensure_project_temp(_APP_ROOT)
+
+
 # 加载环境变量（根目录 `.env` 优先，`prism_backend/.env` 作为补充）
 _BASE_DIR = Path(__file__).resolve().parent.parent  # prism_backend
 _ROOT_ENV = _APP_ROOT / ".env"
@@ -296,6 +300,10 @@ _PLATFORM_PROFILE_URL = {
     "bilibili": "https://member.bilibili.com/platform/home",
     "tiktok": "https://www.tiktok.com/tiktokstudio",
     "youtube": "https://studio.youtube.com",
+    # 微博只有账号/数据能力（无发布链路）：打开个人主页判断登录态即可
+    "weibo": "https://weibo.com/",
+    # 微信公众号 / 服务号：用账号 Cookie 打开微信公众平台后台
+    "wechat_mp": "https://mp.weixin.qq.com/",
 }
 
 # 创作者中心「打开账号」默认定位到发布视频上传页（仅影响 creator/open）
@@ -353,6 +361,52 @@ async def _safe_page_text(page, max_chars: int = 1200) -> str:
     return text[:max_chars]
 
 
+# ── 导航瞬断兜底 ──────────────────────────────────────────────────────────────
+# Chromium 在 fake-IP TUN（Clash/mihomo）下会偶发报域名解析失败：
+#   Page.goto: net::ERR_NAME_NOT_RESOLVED at https://channels.weixin.qq.com/platform
+# 同一域名稍后重试即可正常解析（实测 2026-11-10）。一次瞬断不应让整个
+# 「打开创作中心」直接 500，因此对这类网络类错误做有限次重试。
+_TRANSIENT_NAV_MARKERS = (
+    "ERR_NAME_NOT_RESOLVED",
+    "ERR_NAME_RESOLUTION_FAILED",
+    "ERR_CONNECTION_RESET",
+    "ERR_CONNECTION_CLOSED",
+    "ERR_CONNECTION_ABORTED",
+    "ERR_NETWORK_CHANGED",
+    "ERR_INTERNET_DISCONNECTED",
+    "ERR_ADDRESS_UNREACHABLE",
+    "ERR_EMPTY_RESPONSE",
+)
+
+
+def _is_transient_nav_error(message: str) -> bool:
+    """是否为可重试的网络瞬断（DNS 失败、连接被重置等）。"""
+    text = message or ""
+    return any(marker in text for marker in _TRANSIENT_NAV_MARKERS)
+
+
+async def _goto_with_retry(page, url: str, *, wait_until: str = "domcontentloaded",
+                           timeout: int | None = None, attempts: int = 3,
+                           backoff: float = 0.8):
+    """page.goto + 瞬断重试。
+
+    仅重试网络类错误；加载超时/脚本错误立即抛出，避免把慢页面等成两倍时长。
+    """
+    attempts = max(1, int(attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            return await page.goto(url, wait_until=wait_until, timeout=timeout)
+        except Exception as exc:
+            if attempt >= attempts or not _is_transient_nav_error(str(exc)):
+                raise
+            logger.warning(
+                f"[Worker] Transient navigation failure {attempt}/{attempts} url={url}: "
+                f"{str(exc).splitlines()[0][:200]}"
+            )
+            await asyncio.sleep(backoff * attempt)
+    raise RuntimeError(f"navigation failed: {url}")  # pragma: no cover - 循环内必然 return/raise
+
+
 async def _page_has_any_selector(page, selectors: tuple[str, ...]) -> bool:
     for selector in selectors:
         try:
@@ -406,6 +460,35 @@ async def _classify_kuaishou_login_state(page) -> tuple[str, str]:
         return "session_expired", f"Detected kuaishou login entry: {final_url}"
 
     return "error", f"Unable to classify kuaishou login state: {final_url}"
+
+
+_DOUYIN_LOGIN_TEXT_MARKERS = ("扫码登录", "验证码登录", "密码登录", "我是创作者", "我是MCN机构")
+_DOUYIN_LOGGED_IN_TEXT_MARKERS = ("发布视频", "作品管理", "数据中心", "内容管理", "互动管理", "粉丝数")
+
+
+async def _classify_douyin_login_state(page) -> tuple[str, str]:
+    """判断抖音创作者中心登录态（靠 DOM 文本，而非仅 URL）。
+
+    抖音 cookie 失效时 URL 仍停留在 creator.douyin.com/creator-micro/home，
+    页面直接渲染「我是创作者 / 扫码登录 / 验证码登录」登录框，仅看 URL 会误判为在线。
+    """
+    final_url = page.url or ""
+    if "login" in final_url.lower() or "passport" in final_url.lower():
+        return "session_expired", f"Redirected to douyin login: {final_url}"
+
+    # 登录框/控制台都是异步渲染，最多等几秒直到出现任一标记
+    page_text = ""
+    for _ in range(8):
+        page_text = await _safe_page_text(page, max_chars=5000)
+        if any(m in page_text for m in _DOUYIN_LOGIN_TEXT_MARKERS + _DOUYIN_LOGGED_IN_TEXT_MARKERS):
+            break
+        await asyncio.sleep(1)
+
+    if sum(m in page_text for m in _DOUYIN_LOGIN_TEXT_MARKERS) >= 2:
+        return "session_expired", f"Detected douyin login form: {final_url}"
+    if any(m in page_text for m in _DOUYIN_LOGGED_IN_TEXT_MARKERS):
+        return "logged_in", f"Reached douyin creator console: {final_url}"
+    return "error", f"Unable to classify douyin login state: {final_url}"
 
 
 def _append_sec_uid_log(message: str) -> None:
@@ -468,6 +551,31 @@ async def _apply_storage_state(context, storage_state: Dict[str, Any]) -> None:
     await context.add_init_script(script)
 
 
+@app.post("/admin/reload-workspace")
+async def reload_workspace():
+    """工作区切换后重启本进程，让它按新工作区重新解析 settings。
+
+    不能就地 reload：进程里已 `from ...config import settings` 的模块都持有
+    旧对象，reload 不会更新它们（实测 API 仍读到旧工作区）。容器内没有 PM2
+    也没有 docker socket，因此用非 0 退出码主动退出：restart: unless-stopped
+    只在异常退出时重启容器。
+    """
+    import asyncio as _asyncio
+    import sys as _sys
+
+    async def _exit_soon() -> None:
+        await _asyncio.sleep(1.0)
+        try:
+            _sys.stdout.flush()
+            _sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(75)
+
+    _asyncio.create_task(_exit_soon())
+    return {"success": True, "message": "worker 将重启以应用新工作区", "pid": os.getpid()}
+
+
 @app.get("/health")
 async def health_check():
     """健康检查"""
@@ -514,13 +622,196 @@ async def debug_playwright(headless: bool | None = None):
         return JSONResponse(status_code=500, content={"success": False, "error": err})
 
 
+# Launches are serialized only for one account, never across independent accounts.
+_creator_account_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _current_creator_browser_id() -> str:
+    """创作者中心当前会启动的组件 id。解析失败时返回空串，调用方不得复用旧会话。"""
+    try:
+        from tools import project_browsers
+        return str(project_browsers.resolve_for_creator_center().get("id") or "")
+    except Exception:
+        return ""
+
+
+async def _wait_for_login_state(page, platform_code: str,
+                                stable_seconds: float = 4.0,
+                                max_seconds: float = 12.0,
+                                interval: float = 0.8) -> tuple[str, str]:
+    """等待 SPA 完成跳转后再判定登录态。
+
+    视频号 / 抖音的创作平台先返回 200，客户端脚本随后才决定是否跳登录页；
+    `_classify_channels_login_state` 里「路径以 /platform 开头即已登录」只是 URL 层
+    信号，跳转前必然成立，直接采信就会把「马上要被踢走」判成在线（实测：页面已经
+    停在 login.html，接口却返回 success）。
+
+    因此只把「登录失效」当终局信号，立即返回；「已登录」必须稳定持续
+    `stable_seconds` 秒才采信，超时仍未翻转才认为真的在线。
+    """
+    classify = {
+        "channels": _classify_channels_login_state,
+        "tencent": _classify_channels_login_state,
+        "douyin": _classify_douyin_login_state,
+        "kuaishou": _classify_kuaishou_login_state,
+    }[platform_code]
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    first_logged_in: Optional[float] = None
+    last: tuple[str, str] = ("error", "unclassified")
+
+    while True:
+        state, reason = await classify(page)
+        last = (state, reason)
+        now = loop.time()
+        if state == "session_expired":
+            return state, reason
+        if state == "logged_in":
+            if first_logged_in is None:
+                first_logged_in = now
+            elif now - first_logged_in >= stable_seconds:
+                # 已经稳定在线足够久，不会再被踢到登录页
+                return state, reason
+        else:
+            # 页面还没稳定（可能正在跳转），重置稳定计时
+            first_logged_in = None
+        if now - started >= max_seconds:
+            return last
+        await asyncio.sleep(interval)
+
+
+def _is_weibo_visitor_sub(value: Any) -> bool:
+    """Weibo guest/visitor SUB cookies start with ``_2Ak`` (authenticated ones use ``_2A25``)."""
+    return str(value or "").strip().startswith("_2Ak")
+
+
+def _weibo_cookies_logged_in(cookies: Any) -> bool:
+    """Return True iff cookies contain a non-empty, non-visitor Weibo ``SUB`` cookie."""
+    if not isinstance(cookies, (list, tuple)):
+        return False
+    for item in cookies:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("name") or "") != "SUB":
+            continue
+        val = str(item.get("value") or "").strip()
+        if val and not _is_weibo_visitor_sub(val):
+            return True
+    return False
+
+
+async def _creator_login_problem(platform_code: str, page) -> Optional[tuple[str, str]]:
+    """打开/复用创作者中心后判断登录态；有问题返回 (状态, 原因)，正常返回 None。
+
+    首次打开和「复用已有会话」都必须走这里。原来复用分支直接返回 success，
+    于是 cookie 失效、页面停在 login.html 时前端仍显示「已连接」，用户看到的是
+    一个打不开的窗口。
+
+    注意：视频号 / 抖音的创作平台是 SPA，`goto` 到 /platform 时 HTTP 层已经 200，
+    客户端脚本随后才决定跳不跳登录页。只看一眼 URL 会把「马上要被踢走」判成已登录，
+    所以先等状态落定再判断。
+    """
+    if platform_code in ("channels", "tencent", "douyin", "kuaishou"):
+        state, reason = await _wait_for_login_state(page, platform_code)
+        return state, reason
+    if platform_code == "bilibili":
+        # 未登录会被 passport 接走；这条检查在重构前就有，不能漏。
+        current_url = (page.url or "").lower()
+        if "passport.bilibili.com" in current_url or "passport.bilibili" in current_url:
+            return "session_expired", f"Redirected to bilibili passport: {page.url}"
+    if platform_code in ("tiktok", "youtube"):
+        await page.wait_for_timeout(2500)  # 等待可能的登录跳转落定
+        current_url = (page.url or "").lower()
+        if platform_code == "youtube":
+            redirected = (
+                "accounts.google.com" in current_url
+                or "/signin" in current_url
+                or ("youtube.com" in current_url and "studio.youtube.com" not in current_url)
+            )
+        else:
+            redirected = (
+                "login" in current_url
+                or ("tiktok.com" in current_url and "tiktokstudio" not in current_url and "creator" not in current_url)
+            )
+        if redirected:
+            return "session_expired", f"Redirected to login page: {page.url}"
+    if platform_code == "weibo":
+        # 微博未登录时可能跳转到 passport.weibo.com/visitor/visitor 或 weibo.com/newlogin
+        # 并只种下游客 SUB（_2Ak...）；必须结合 URL 与真实登录态 SUB 判定。
+        wait_fn = getattr(page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            with contextlib.suppress(Exception):
+                await wait_fn(1500)
+        current_url = (getattr(page, "url", "") or "").lower()
+        if any(marker in current_url for marker in ("passport.weibo.com", "signin", "signup", "login.php")):
+            return "session_expired", f"Redirected to weibo login: {page.url}"
+        ctx = getattr(page, "context", None)
+        cookies_fn = getattr(ctx, "cookies", None) if ctx is not None else None
+        if callable(cookies_fn):
+            try:
+                cookies = await cookies_fn()
+            except Exception:
+                cookies = None
+            if cookies is not None and not _weibo_cookies_logged_in(cookies):
+                return "session_expired", f"Weibo session is guest/unauthenticated: {page.url}"
+        elif "newlogin" in current_url:
+            return "session_expired", f"Redirected to weibo guest page: {page.url}"
+    return None
+
+
 @app.post("/creator/open")
 async def open_creator_center(req: OpenCreatorCenterRequest):
+    if not req.account_id:
+        return await _open_creator_center(req)
+    key = ((req.platform or "").strip().lower(), req.account_id)
+    lock = _creator_account_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        # 同一组件才复用页面，避免切换创作者中心浏览器后仍停在旧进程里。
+        current_browser = _current_creator_browser_id()
+        for sid, existing in list(sessions.items()):
+            if not (existing.get("type") == "creator_center" and
+                    existing.get("account_id") == req.account_id and
+                    existing.get("platform") == key[0]):
+                continue
+            page = existing.get("page")
+            same_browser = bool(existing.get("browser_id")) and existing.get("browser_id") == current_browser
+            if same_browser and page is not None and not page.is_closed():
+                target = req.url or _CREATOR_UPLOAD_URL.get(key[0]) or _PLATFORM_PROFILE_URL.get(key[0])
+                if target != existing.get("profile_url"):
+                    await _goto_with_retry(page, target, wait_until="domcontentloaded", timeout=req.timeout_ms)
+                    existing["profile_url"] = target
+                # 复用也要校验登录态：cookie 失效时页面会停在登录页，
+                # 原来这里无条件返回 success，前端会显示「已连接」但窗口打不开。
+                problem = await _creator_login_problem(key[0], page)
+                if problem is not None and problem[0] != "logged_in":
+                    state, reason = problem
+                    logger.error(f"[Worker] Creator center reuse failed login check: {reason}")
+                    await _cleanup_session(sid, existing)
+                    sessions.pop(sid, None)
+                    return JSONResponse(status_code=401 if state == "session_expired" else 500, content={
+                        "success": False,
+                        "error": "Login required: cookies may be expired or invalid" if state == "session_expired"
+                                 else "Unable to confirm creator login state",
+                        "detail": reason,
+                    })
+                existing["created_at"] = asyncio.get_running_loop().time()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(page.bring_to_front(), timeout=0.8)
+                return {"success": True, "data": {"session_id": sid, "url": target,
+                        "reused": True, "persistent": existing.get("persistent", False)}}
+            await _cleanup_session(sid, existing)
+            sessions.pop(sid, None)
+        return await _open_creator_center(req)
+
+
+async def _open_creator_center(req: OpenCreatorCenterRequest):
     """
     打开创作者中心（使用 storage_state 复用登录态）。
 
     说明：该接口会在运行本服务的机器上打开浏览器窗口（headless=false 时）。
     """
+    backend = owned_session = pw = browser = context = None
     try:
         platform_code = (req.platform or "").strip().lower()
         profile_url = (req.url or "").strip() or _CREATOR_UPLOAD_URL.get(platform_code) or _PLATFORM_PROFILE_URL.get(platform_code)
@@ -534,60 +825,9 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
         from utils.automation_provider import async_playwright
         from myUtils.automation_context_factory import create_context_with_policy
 
-        # Creator center is more stable in a clean ephemeral context.
-        # Reuse storage_state for login, but avoid the per-account persistent profile.
-        pw = await async_playwright().start()
-        browser = None
-        context = None
-
-        # Close stale creator-center sessions for the same account/platform first.
-        existing_session_id = None
-        if req.account_id:
-            async with sessions_lock:
-                for sid, sess in sessions.items():
-                    if (
-                        sess.get("type") == "creator_center"
-                        and sess.get("account_id") == req.account_id
-                        and sess.get("platform") == platform_code
-                    ):
-                        existing_session_id = sid
-                        break
-
-        if existing_session_id:
-            logger.warning(
-                f"[Worker] Account {req.account_id} already has session {existing_session_id}, closing old session first"
-            )
-            try:
-                async with sessions_lock:
-                    old_sess = sessions.pop(existing_session_id, None)
-                if old_sess:
-                    with contextlib.suppress(Exception):
-                        if old_sess.get("page"):
-                            await old_sess["page"].close()
-                    with contextlib.suppress(Exception):
-                        if old_sess.get("context"):
-                            await old_sess["context"].close()
-                    with contextlib.suppress(Exception):
-                        browser_obj = old_sess.get("browser")
-                        if browser_obj:
-                            await browser_obj.close()
-                    with contextlib.suppress(Exception):
-                        if old_sess.get("pw"):
-                            await old_sess["pw"].stop()
-                    await asyncio.sleep(1)
-                    logger.info(f"[Worker] Old session {existing_session_id} closed successfully")
-            except Exception as e:
-                logger.error(f"[Worker] Failed to close old session: {e}")
-
-        browser, context, _, _ = await create_context_with_policy(
-            pw,
-            platform=platform_code,
-            account_id=None,
-            headless=headless,
-            storage_state=req.storage_state,
-            force_ephemeral=True,
-            disable_proxy=True,
-            launch_kwargs={"args": ["--no-sandbox"]},
+        from fastapi_app.services.creator_runtime import start_creator_browser
+        backend, owned_session, pw, browser, context = await start_creator_browser(
+            platform_code, req.account_id, headless, req.storage_state
         )
 
         # 对于持久化上下文，复用已有的页面而不是创建新页面（避免 about:blank）
@@ -595,117 +835,53 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
         if pages:
             page = pages[0]
             logger.info(f"[Worker] Reusing existing page: {page.url}")
-            await page.goto(profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
+            await _goto_with_retry(page, profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
         else:
             page = await context.new_page()
             logger.info(f"[Worker] Created new page, navigating to {profile_url}")
-            await page.goto(profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
+            await _goto_with_retry(page, profile_url, wait_until="domcontentloaded", timeout=req.timeout_ms)
 
         # 🔧 调试：记录最终的页面 URL 和 Cookie 数量
         final_url = page.url
         final_cookies = await context.cookies()
         logger.info(f"[Worker] Page loaded: url={final_url}, cookies={len(final_cookies)}")
 
-        if platform_code in ["channels", "tencent"]:
-            channels_state, channels_reason = await _classify_channels_login_state(page)
-            if channels_state != "logged_in":
-                logger.error(f"[Worker] WeChat Channels login check failed: {channels_reason}")
-                try:
-                    screenshot_path = Path("logs") / f"channels_login_redirect_{req.account_id}.png"
-                    screenshot_path.parent.mkdir(exist_ok=True)
-                    await page.screenshot(path=str(screenshot_path), full_page=False)
-                    logger.info(f"[Worker] Screenshot saved: {screenshot_path}")
-                except Exception:
-                    pass
-                with contextlib.suppress(Exception):
-                    await page.close()
-                with contextlib.suppress(Exception):
-                    await context.close()
-                with contextlib.suppress(Exception):
-                    await browser.close()
-                with contextlib.suppress(Exception):
+        # 打开后统一判定登录态：cookie 失效时页面会停在登录页/首页，
+        # 返回 401 让前端明确提示「需要重新登录」，而不是给一个打不开的窗口。
+        problem = await _creator_login_problem(platform_code, page)
+        if problem is not None and problem[0] != "logged_in":
+            state, reason = problem
+            logger.error(f"[Worker] Creator center login check failed: {reason}")
+            try:
+                screenshot_path = Path("logs") / f"channels_login_redirect_{req.account_id}.png"
+                screenshot_path.parent.mkdir(exist_ok=True)
+                await page.screenshot(path=str(screenshot_path), full_page=False)
+                logger.info(f"[Worker] Screenshot saved: {screenshot_path}")
+            except Exception:
+                pass
+            with contextlib.suppress(Exception):
+                await page.close()
+            with contextlib.suppress(Exception):
+                await context.close()
+            with contextlib.suppress(Exception):
+                await browser.close()
+            with contextlib.suppress(Exception):
+                if backend is not None and owned_session is not None:
+                    await backend.stop(owned_session)
+                else:
                     await pw.stop()
-                return JSONResponse(status_code=401 if channels_state == "session_expired" else 500, content={
-                    "success": False,
-                    "error": "Login required: cookies may be expired or invalid" if channels_state == "session_expired" else "Unable to confirm creator login state",
-                    "detail": channels_reason
-                })
+            return JSONResponse(status_code=401 if state == "session_expired" else 500, content={
+                "success": False,
+                "error": ("Login required: cookies may be expired or invalid"
+                          if state == "session_expired" else "Unable to confirm creator login state"),
+                "detail": reason,
+            })
 
-        # 🔧 视频号特殊检查：如果跳转到登录页，立即返回错误
-        if platform_code in ["channels", "tencent"]:
-            # 检查是否在登录页
-            if "login" in final_url.lower() or final_url == "https://channels.weixin.qq.com/":
-                logger.error(f"[Worker] WeChat Channels redirected to login page, cookies may be invalid")
-                # 截图保存（用于调试）
-                try:
-                    screenshot_path = Path("logs") / f"channels_login_redirect_{req.account_id}.png"
-                    screenshot_path.parent.mkdir(exist_ok=True)
-                    await page.screenshot(path=str(screenshot_path), full_page=False)
-                    logger.info(f"[Worker] Screenshot saved: {screenshot_path}")
-                except Exception:
-                    pass
-                # 清理并返回错误
-                with contextlib.suppress(Exception):
-                    await page.close()
-                with contextlib.suppress(Exception):
-                    await context.close()
-                with contextlib.suppress(Exception):
-                    await browser.close()
-                with contextlib.suppress(Exception):
-                    await pw.stop()
-                return JSONResponse(status_code=401, content={
-                    "success": False,
-                    "error": "Login required: cookies may be expired or invalid",
-                    "detail": f"Redirected to {final_url}"
-                })
 
-        if platform_code == "bilibili":
-            current_url = (page.url or "").lower()
-            if "passport.bilibili.com" in current_url or "passport.bilibili" in current_url:
-                with contextlib.suppress(Exception):
-                    await page.close()
-                with contextlib.suppress(Exception):
-                    await context.close()
-                with contextlib.suppress(Exception):
-                    await browser.close()
-                with contextlib.suppress(Exception):
-                    await pw.stop()
-                return JSONResponse(status_code=401, content={"success": False, "error": "Login required"})
-
-        # TikTok / YouTube 登录态检查：cookie 无效时会被踢回登录页/首页
-        if platform_code in ("tiktok", "youtube"):
-            await page.wait_for_timeout(2500)  # 等待可能的登录跳转落定
-            current_url = (page.url or "").lower()
-            redirected_to_login = False
-            if platform_code == "youtube":
-                # 有效登录态应停留在 studio.youtube.com；被踢则落到 accounts.google.com / 普通 youtube
-                redirected_to_login = (
-                    "accounts.google.com" in current_url
-                    or "/signin" in current_url
-                    or ("youtube.com" in current_url and "studio.youtube.com" not in current_url)
-                )
-            else:  # tiktok
-                # 有效登录态应停留在 tiktokstudio / creator-center；被踢则落到 login 或普通首页
-                redirected_to_login = (
-                    "login" in current_url
-                    or ("tiktok.com" in current_url and "tiktokstudio" not in current_url and "creator" not in current_url)
-                )
-            if redirected_to_login:
-                logger.warning(f"[Worker] {platform_code} redirected to login page: {page.url}")
-                with contextlib.suppress(Exception):
-                    await page.close()
-                with contextlib.suppress(Exception):
-                    await context.close()
-                with contextlib.suppress(Exception):
-                    await browser.close()
-                with contextlib.suppress(Exception):
-                    await pw.stop()
-                return JSONResponse(status_code=401, content={
-                    "success": False,
-                    "error": "Login required: cookies may be expired or invalid",
-                    "detail": f"Redirected to {page.url}",
-                })
-
+        # A restored persistent profile can open other blank tabs or windows.
+        # Surface the actual creator tab on the shared desktop, without closing them.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(page.bring_to_front(), timeout=0.8)
         session_id = f"creator_{uuid.uuid4().hex[:12]}"
         now = asyncio.get_running_loop().time()
         async with sessions_lock:
@@ -718,15 +894,26 @@ async def open_creator_center(req: OpenCreatorCenterRequest):
                 "context": context,
                 "page": page,
                 "profile_url": profile_url,
-                "persistent": False,
+                "persistent": bool(req.account_id),
+                "owned_backend": backend,
+                "owned_browser_session": owned_session,
                 "account_id": req.account_id,
                 "platform": platform_code,
+                "browser_id": _current_creator_browser_id(),
             }
 
         logger.info(f"[Worker] Creator center opened: platform={platform_code} session={session_id}")
-        return {"success": True, "data": {"session_id": session_id, "url": profile_url}}
+        return {"success": True, "data": {"session_id": session_id, "url": profile_url,
+                "reused": False, "persistent": bool(req.account_id)}}
 
     except Exception as e:
+        with contextlib.suppress(Exception):
+            if backend is not None and owned_session is not None:
+                await backend.stop(owned_session)
+            else:
+                if context is not None: await context.close()
+                if browser is not None: await browser.close()
+                if pw is not None: await pw.stop()
         err = str(e) or type(e).__name__
         logger.error(f"[Worker] Open creator center failed: {err}", exc_info=True)
         return JSONResponse(status_code=500, content={"success": False, "error": err})
@@ -760,7 +947,7 @@ async def fetch_creator_sec_uid(req: CreatorSecUidRequest):
                 headless=headless,
                 storage_state=req.storage_state,
                 force_ephemeral=bool(req.storage_state),
-                launch_kwargs={"args": ["--no-sandbox"]},
+                launch_kwargs={},
             )
             _append_sec_uid_log("context created")
             page = await context.new_page()
@@ -954,6 +1141,24 @@ def _platform_login_state_for_url(platform: str, final_url: str) -> str:
         if "tiktok.com" in url and "tiktokstudio" not in url and "creator" not in url and "video" not in url:
             return "session_expired"
         return "logged_in"
+    if platform == "weibo":
+        # 微博未登录会被踢到 passport.weibo.com/sso/signin、weibo.com/login.php
+        # 或注册页；已登录通常停留在 weibo.com / weibo.com/u/<uid> / weibo.com/ajax/...
+        if (
+            "passport.weibo.com" in url
+            or "signin" in url
+            or "signup" in url
+            or "login" in url
+        ):
+            return "session_expired"
+        return "logged_in" if "weibo.com" in url else "error"
+    if platform == "wechat_mp":
+        # 微信公众号 / 服务号：登录后会跳转到 mp.weixin.qq.com/cgi-bin/home?token=...
+        if "mp.weixin.qq.com/cgi-bin/home" in url and "token=" in url:
+            return "logged_in"
+        if "mp.weixin.qq.com" in url:
+            return "session_expired"
+        return "error"
     return "session_expired" if "login" in url else "logged_in"
 
 
@@ -983,6 +1188,10 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
         "tencent": "https://channels.weixin.qq.com/platform/home",
         "tiktok": "https://www.tiktok.com/tiktokstudio",
         "youtube": "https://studio.youtube.com",
+        # 微博：登录态停留在 weibo.com，未登录会跳 passport/signin
+        "weibo": "https://weibo.com/",
+        # 微信公众号 / 服务号：带有效 cookie 访问首页会自动跳 /cgi-bin/home?token=...
+        "wechat_mp": "https://mp.weixin.qq.com/",
     }
 
     creator_url = creator_urls.get(platform)
@@ -1022,7 +1231,7 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
             storage_state=storage_state,
             force_ephemeral=True,
             disable_proxy=True,
-            launch_kwargs={"args": ["--no-sandbox"]},
+            launch_kwargs={},
         )
 
         page = await context.new_page()
@@ -1042,6 +1251,27 @@ async def _check_single_account_login_worker(account_id: str, platform: str, coo
             login_state, reason = await _classify_kuaishou_login_state(page)
             result["login_status"] = "logged_in" if login_state == "logged_in" else "session_expired" if login_state == "session_expired" else "error"
             result["error"] = None if result["login_status"] == "logged_in" else reason
+        elif platform == "douyin":
+            # 抖音掉线时 URL 不变，只渲染登录框，需 DOM 文本判断
+            login_state, reason = await _classify_douyin_login_state(page)
+            result["login_status"] = "logged_in" if login_state == "logged_in" else "session_expired" if login_state == "session_expired" else "error"
+            result["error"] = None if result["login_status"] == "logged_in" else reason
+        elif platform == "weibo":
+            # 微博游客页（newlogin / visitor）会种下 _2Ak 游客 SUB；必须同时校验 URL 与真实登录态 SUB。
+            url_lower = (final_url or "").lower()
+            weibo_cookies = await context.cookies()
+            if any(m in url_lower for m in ("passport.weibo.com", "signin", "signup", "login.php")):
+                result["login_status"] = "session_expired"
+                result["error"] = "redirected to login"
+            elif not _weibo_cookies_logged_in(weibo_cookies):
+                result["login_status"] = "session_expired"
+                result["error"] = "weibo visitor cookie only (not logged in)"
+            elif "weibo.com" in url_lower:
+                result["login_status"] = "logged_in"
+                result["error"] = None
+            else:
+                result["login_status"] = "error"
+                result["error"] = f"unexpected weibo url: {final_url}"
         else:
             # 其它平台按 URL 判定登录态（tiktok/youtube 用域内精确判断，其余看是否跳转登录）
             result["login_status"] = _platform_login_state_for_url(platform, final_url)
@@ -1170,9 +1400,39 @@ async def close_creator_center(session_id: str):
         return JSONResponse(status_code=500, content={"success": False, "error": err})
 
 
+@app.post("/creator/close-all")
+async def close_all_creator_centers():
+    """切换创作者中心浏览器后立即生效：关闭所有活跃的创作者中心会话。"""
+    async with sessions_lock:
+        creator_ids = [sid for sid, s in sessions.items() if s.get("type") == "creator_center"]
+    closed = 0
+    errors = []
+    for sid in creator_ids:
+        try:
+            async with sessions_lock:
+                session = sessions.get(sid)
+            if not session or session.get("type") != "creator_center":
+                continue
+            await _cleanup_session(sid, session)
+            async with sessions_lock:
+                sessions.pop(sid, None)
+            closed += 1
+        except Exception as e:
+            errors.append(type(e).__name__)
+            logger.error(f"[Worker] Close creator center {sid} failed", exc_info=True)
+    if errors and closed == 0:
+        return JSONResponse(status_code=500, content={"success": False, "closed": 0, "error": errors[0]})
+    return {"success": True, "closed": closed, "errors": errors}
+
+
 async def _cleanup_session(session_id: str, session: Dict[str, Any]) -> None:
     # Creator-center sessions own their Playwright lifecycle.
     if session.get("type") == "creator_center":
+        owned_backend = session.get("owned_backend")
+        owned_session = session.get("owned_browser_session")
+        if owned_backend is not None and owned_session is not None:
+            await owned_backend.stop(owned_session)
+            return
         page = session.get("page")
         context = session.get("context")
         browser = session.get("browser")
@@ -1233,7 +1493,7 @@ async def enrich_account(req: EnrichAccountRequest):
                 headless=headless,
                 storage_state=req.storage_state,
                 force_ephemeral=bool(req.storage_state),
-                launch_kwargs={"args": ["--no-sandbox"]},
+                launch_kwargs={},
             )
             page = await context.new_page()
             await page.goto(profile_url, timeout=req.timeout_ms, wait_until="domcontentloaded")
@@ -1341,7 +1601,8 @@ async def generate_qrcode(platform: str, account_id: str, headless: bool | None 
             )
 
         if headless is None:
-            headless = _env_bool("PLAYWRIGHT_HEADLESS", True)
+            from fastapi_app.services.login_headed import resolve_login_headless
+            headless = resolve_login_headless(platform=platform, env_headless=_env_bool("PLAYWRIGHT_HEADLESS", True))
 
         # 创建适配器实例
         adapter = adapter_class(config={"headless": headless, "account_id": account_id, "login_role": login_role})
@@ -1453,6 +1714,8 @@ async def poll_qrcode_status(session_id: str):
                 "status": result.status.value,
                 "message": result.message,
                 "cookies": result.cookies,
+                # Worker-only recovery metadata. Backend must never pass this or cookies to the UI.
+                "sms_callback": session.get("sms_callback"),
                 "user_info": {
                     "user_id": result.user_info.user_id if result.user_info else None,
                     "name": result.user_info.name if result.user_info else None,
@@ -1500,8 +1763,18 @@ async def login_view(session_id: str):
     session = sessions.get(session_id)
     if not session:
         raise HTTPException(404, '登录会话不存在')
-    async with session.setdefault('interaction_lock', asyncio.Lock()):
-        return await viewport_frame(session, session_id)
+    lock = session.setdefault('interaction_lock', asyncio.Lock())
+    if lock.locked():
+        raise HTTPException(503, '登录浏览器正在处理操作，画面稍后自动恢复')
+    try:
+        async with asyncio.timeout(7):
+            async with lock:
+                return await viewport_frame(session, session_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.debug(f"Login viewport unavailable: {type(exc).__name__}")
+        raise HTTPException(503, '浏览器画面请求未能完成，请稍候；持续失败时请重新打开会话') from None
 
 @app.post('/qrcode/pointer/{session_id}')
 async def login_pointer(session_id: str, payload: PointerInput):
@@ -1516,13 +1789,23 @@ class SmsLoginStartRequest(BaseModel):
     platform: str = Field(pattern=r"^(douyin|kuaishou|xiaohongshu|bilibili)$")
     account_id: str = Field(min_length=1, max_length=100)
     phone: str = Field(pattern=r"^1[0-9]{10}$", repr=False)
-    headless: bool = True
+    headless: bool | None = None
 
 
 @app.post("/sms/start")
 async def start_sms_login(payload: SmsLoginStartRequest):
     from app_new.platforms.phone_login import PhoneLoginAdapter
-    adapter = PhoneLoginAdapter(payload.platform, {"headless": payload.headless, "account_id": payload.account_id, "login_role": payload.login_role})
+    from fastapi_app.core.config import settings
+    from fastapi_app.services.login_headed import resolve_login_headless, shared_display_available
+    requires_display = payload.headless is False or (
+        payload.platform == "douyin" and payload.headless is None and bool(os.getenv("DISPLAY")))
+    if requires_display and sys.platform.startswith("linux") and not shared_display_available():
+        return JSONResponse(status_code=409, content={"success": False, "error": "未启动抖音窗口：Docker VNC 共享桌面不可用"})
+    headless = payload.headless if payload.headless is not None else resolve_login_headless(
+        platform=payload.platform, env_headless=_env_bool("PLAYWRIGHT_HEADLESS", True))
+    if requires_display and sys.platform.startswith("linux"):
+        headless = False
+    adapter = PhoneLoginAdapter(payload.platform, {"headless": headless, "account_id": payload.account_id, "login_role": payload.login_role})
     stale = []
     async with sessions_lock:
         for sid, session in list(sessions.items()):
@@ -1539,6 +1822,9 @@ async def start_sms_login(payload: SmsLoginStartRequest):
                 "platform": payload.platform, "account_id": payload.account_id, "adapter": adapter,
                 "qr_data": data, "created_at": asyncio.get_running_loop().time(),
                 "expires_in": 600, "interaction_lock": asyncio.Lock(), "type": "sms",
+                "sms_callback": {"platform": "douyin", "account_id": payload.account_id,
+                                 "workspace_db": str(Path(settings.DATABASE_PATH).resolve())}
+                                if payload.platform == "douyin" else None,
             }
         return {"success": True, "data": {"session_id": data.session_id, "qr_image": "", "expires_in": 600,
                                               "verification": await adapter.verification_state()}}
@@ -1558,18 +1844,25 @@ async def qrcode_sms_action(session_id: str, payload: SmsActionRequest):
     if not hasattr(adapter, "sms_action"):
         return JSONResponse(status_code=400, content={"success": False, "error": "当前登录方式不支持短信验证"})
     try:
-        async with session.setdefault("interaction_lock", asyncio.Lock()):
+        async with asyncio.timeout(17), session.setdefault("interaction_lock", asyncio.Lock()):
             if payload.action == "select_account":
                 result = await adapter.sms_action(session_id, payload.action, account_choice=payload.account_choice)
             else:
                 result = await adapter.sms_action(session_id, payload.action, payload.code)
+            if (session.get("platform") == "douyin" and payload.action in {"request", "resend"}
+                    and result.get("success") is True and hasattr(adapter, "verification_state")):
+                result = {**result, "verification": await adapter.verification_state()}
             session["created_at"] = asyncio.get_running_loop().time()
             return result
+    except TimeoutError:
+        return JSONResponse(status_code=504, content={"success": False, "error": "短信操作等待超时，发送结果未确认。请先检查手机或登录窗口，系统不会自动重发。"})
     except ValueError as exc:
         return JSONResponse(status_code=409, content={"success": False, "error": str(exc)})
-    except Exception:
-        # Do not log browser exceptions: they can include the supplied code.
-        return JSONResponse(status_code=502, content={"success": False, "error": "短信验证操作失败，请在登录浏览器中检查状态"})
+    except Exception as exc:
+        # Exception messages and traces may contain numbers/codes. Only log the failure class.
+        logger.warning("SMS action failed platform=%s action=%s kind=%s",
+                       session.get("platform"), payload.action, type(exc).__name__)
+        return JSONResponse(status_code=502, content={"success": False, "error": "短信操作未完成，请查看 Docker 桌面的登录窗口；未自动重试。"})
 
 
 @app.delete("/qrcode/cancel/{session_id}")
@@ -1667,20 +1960,26 @@ async def shutdown_event():
     async with sessions_lock:
         items = list(sessions.items())
 
-    for session_id, session in items:
+    async def close_one(session_id, session):
         try:
             await _cleanup_session(session_id, session)
         except Exception as e:
             logger.error(f"[Worker] Cleanup failed for {session_id[:8]}: {e}")
+    await asyncio.gather(*(close_one(sid, session) for sid, session in items))
 
     async with sessions_lock:
         sessions.clear()
     logger.info("[Worker] All sessions cleaned")
 
 
+
+# Optional project Chrome shares the existing Linux desktop; no extra Compose stack.
+from automation_worker.chrome_component import router as chrome_component_router
+app.include_router(chrome_component_router)
+
 if __name__ == "__main__":
-    # 配置
-    HOST = "127.0.0.1"
+    # 配置。本机默认只听回环；容器里用 AUTOMATION_WORKER_HOST=0.0.0.0。
+    HOST = os.getenv("AUTOMATION_WORKER_HOST", "127.0.0.1").strip() or "127.0.0.1"
     PORT = 7001  # 使用不同的端口，避免与 API 服务冲突
 
     PORT = int(os.getenv("AUTOMATION_WORKER_PORT", str(PORT)))

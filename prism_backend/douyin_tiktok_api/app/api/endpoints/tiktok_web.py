@@ -15,7 +15,7 @@ TikTokWebCrawler = TikTokWebCrawler()
             response_model=ResponseModel,
             summary="获取单个作品数据/Get single video data")
 async def fetch_one_video(request: Request,
-                            itemId: str = Query(examples={"example": {"value": "7339393672959757570"}}, description="作品id/Video id")):
+                            itemId: str = Query(openapi_examples={"example": {"value": "7339393672959757570"}}, description="作品id/Video id")):
     """
     # [中文]
     ### 用途:
@@ -101,7 +101,7 @@ async def fetch_user_profile(request: Request,
             response_model=ResponseModel,
             summary="获取用户的作品列表/Get user posts")
 async def fetch_user_post(request: Request,
-                          secUid: str = Query(examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
+                          secUid: str = Query(openapi_examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
                                               description="用户secUid/User secUid"),
                           cursor: int = Query(default=0, description="翻页游标/Page cursor"),
                           count: int = Query(default=35, description="每页数量/Number per page"),
@@ -155,7 +155,7 @@ async def fetch_user_post(request: Request,
             summary="获取用户的点赞列表/Get user likes")
 async def fetch_user_like(request: Request,
                           secUid: str = Query(
-                              examples={"example": {"value": "MS4wLjABAAAAq1iRXNduFZpY301UkVpJ1eQT60_NiWS9QQSeNqmNQEDJp0pOF8cpleNEdiJx5_IU"}},
+                              openapi_examples={"example": {"value": "MS4wLjABAAAAq1iRXNduFZpY301UkVpJ1eQT60_NiWS9QQSeNqmNQEDJp0pOF8cpleNEdiJx5_IU"}},
                               description="用户secUid/User secUid"),
                           cursor: int = Query(default=0, description="翻页游标/Page cursor"),
                           count: int = Query(default=35, description="每页数量/Number per page"),
@@ -210,8 +210,8 @@ async def fetch_user_like(request: Request,
             response_model=ResponseModel,
             summary="获取用户的收藏列表/Get user favorites")
 async def fetch_user_collect(request: Request,
-                             cookie: str = Query(examples={"example": {"value": "Your_Cookie"}}, description="用户cookie/User cookie"),
-                             secUid: str = Query(examples={"example": {"value": "Your_SecUid"}}, description="用户secUid/User secUid"),
+                             cookie: str = Query(openapi_examples={"example": {"value": "Your_Cookie"}}, description="用户cookie/User cookie"),
+                             secUid: str = Query(openapi_examples={"example": {"value": "Your_SecUid"}}, description="用户secUid/User secUid"),
                              cursor: int = Query(default=0, description="翻页游标/Page cursor"),
                              count: int = Query(default=30, description="每页数量/Number per page"),
                              coverFormat: int = Query(default=2, description="封面格式/Cover format")):
@@ -268,7 +268,7 @@ async def fetch_user_collect(request: Request,
             response_model=ResponseModel,
             summary="获取用户的播放列表/Get user play list")
 async def fetch_user_play_list(request: Request,
-                               secUid: str = Query(examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
+                               secUid: str = Query(openapi_examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
                                                    description="用户secUid/User secUid"),
                                cursor: int = Query(default=0, description="翻页游标/Page cursor"),
                                count: int = Query(default=30, description="每页数量/Number per page")):
@@ -317,7 +317,7 @@ async def fetch_user_play_list(request: Request,
             response_model=ResponseModel,
             summary="获取用户的合辑列表/Get user mix list")
 async def fetch_user_mix(request: Request,
-                         mixId: str = Query(examples={"example": {"value": "7101538765474106158"}},
+                         mixId: str = Query(openapi_examples={"example": {"value": "7101538765474106158"}},
                                             description="合辑id/Mix id"),
                          cursor: int = Query(default=0, description="翻页游标/Page cursor"),
                          count: int = Query(default=30, description="每页数量/Number per page")):
@@ -366,7 +366,7 @@ async def fetch_user_mix(request: Request,
             response_model=ResponseModel,
             summary="获取作品的评论列表/Get video comments")
 async def fetch_post_comment(request: Request,
-                             aweme_id: str = Query(examples={"example": {"value": "7304809083817774382"}}, description="作品id/Video id"),
+                             aweme_id: str = Query(openapi_examples={"example": {"value": "7304809083817774382"}}, description="作品id/Video id"),
                              cursor: int = Query(default=0, description="翻页游标/Page cursor"),
                              count: int = Query(default=20, description="每页数量/Number per page"),
                              current_region: str = Query(default="", description="当前地区/Current region")):
@@ -418,8 +418,8 @@ async def fetch_post_comment(request: Request,
             response_model=ResponseModel,
             summary="获取作品的评论回复列表/Get video comment replies")
 async def fetch_post_comment_reply(request: Request,
-                                   item_id: str = Query(examples={"example": {"value": "7304809083817774382"}}, description="作品id/Video id"),
-                                   comment_id: str = Query(examples={"example": {"value": "7304877760886588191"}},
+                                   item_id: str = Query(openapi_examples={"example": {"value": "7304809083817774382"}}, description="作品id/Video id"),
+                                   comment_id: str = Query(openapi_examples={"example": {"value": "7304877760886588191"}},
                                                            description="评论id/Comment id"),
                                    cursor: int = Query(default=0, description="翻页游标/Page cursor"),
                                    count: int = Query(default=20, description="每页数量/Number per page"),
@@ -475,7 +475,7 @@ async def fetch_post_comment_reply(request: Request,
             response_model=ResponseModel,
             summary="获取用户的粉丝列表/Get user followers")
 async def fetch_user_fans(request: Request,
-                          secUid: str = Query(examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
+                          secUid: str = Query(openapi_examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
                                               description="用户secUid/User secUid"),
                           count: int = Query(default=30, description="每页数量/Number per page"),
                           maxCursor: int = Query(default=0, description="最大游标/Max cursor"),
@@ -528,7 +528,7 @@ async def fetch_user_fans(request: Request,
             response_model=ResponseModel,
             summary="获取用户的关注列表/Get user followings")
 async def fetch_user_follow(request: Request,
-                            secUid: str = Query(examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
+                            secUid: str = Query(openapi_examples={"example": {"value": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM"}},
                                                 description="用户secUid/User secUid"),
                             count: int = Query(default=30, description="每页数量/Number per page"),
                             maxCursor: int = Query(default=0, description="最大游标/Max cursor"),
@@ -616,7 +616,7 @@ async def generate_real_msToken(request: Request):
             response_model=ResponseModel,
             summary="生成ttwid/Generate ttwid")
 async def generate_ttwid(request: Request,
-                         cookie: str = Query(examples={"example": {"value": "Your_Cookie"}}, description="用户cookie/User cookie")):
+                         cookie: str = Query(openapi_examples={"example": {"value": "Your_Cookie"}}, description="用户cookie/User cookie")):
     """
     # [中文]
     ### 用途:
@@ -657,10 +657,10 @@ async def generate_ttwid(request: Request,
             summary="生成xbogus/Generate xbogus")
 async def generate_xbogus(request: Request,
                           url: str = Query(
-                              examples={"example": {"value": "https://www.tiktok.com/api/item/detail/?WebIdLastTime=1712665533&aid=1988&app_language=en&app_name=tiktok_web&browser_language=en-US&browser_name=Mozilla&browser_online=true&browser_platform=Win32&browser_version=5.0%20%28Windows%29&channel=tiktok_web&cookie_enabled=true&device_id=7349090360347690538&device_platform=web_pc&focus_state=true&from_page=user&history_len=4&is_fullscreen=false&is_page_visible=true&language=en&os=windows&priority_region=US&referer=&region=US&root_referer=https%3A%2F%2Fwww.tiktok.com%2F&screen_height=1080&screen_width=1920&webcast_language=en&tz_name=America%2FTijuana&msToken=AYFCEapCLbMrS8uTLBoYdUMeeVLbCdFQ_QF_-OcjzJw1CPr4JQhWUtagy0k4a9IITAqi5Qxr2Vdh9mgCbyGxTnvWLa4ZVY6IiSf6lcST-tr0IXfl-r_ZTpzvWDoQfqOVsWCTlSNkhAwB-tap5g==&itemId=7339393672959757570"}},
+                              openapi_examples={"example": {"value": "https://www.tiktok.com/api/item/detail/?WebIdLastTime=1712665533&aid=1988&app_language=en&app_name=tiktok_web&browser_language=en-US&browser_name=Mozilla&browser_online=true&browser_platform=Win32&browser_version=5.0%20%28Windows%29&channel=tiktok_web&cookie_enabled=true&device_id=7349090360347690538&device_platform=web_pc&focus_state=true&from_page=user&history_len=4&is_fullscreen=false&is_page_visible=true&language=en&os=windows&priority_region=US&referer=&region=US&root_referer=https%3A%2F%2Fwww.tiktok.com%2F&screen_height=1080&screen_width=1920&webcast_language=en&tz_name=America%2FTijuana&msToken=AYFCEapCLbMrS8uTLBoYdUMeeVLbCdFQ_QF_-OcjzJw1CPr4JQhWUtagy0k4a9IITAqi5Qxr2Vdh9mgCbyGxTnvWLa4ZVY6IiSf6lcST-tr0IXfl-r_ZTpzvWDoQfqOVsWCTlSNkhAwB-tap5g==&itemId=7339393672959757570"}},
                               description="未签名的API URL/Unsigned API URL"),
                           user_agent: str = Query(
-                              examples={"example": {"value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3"}},
+                              openapi_examples={"example": {"value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3"}},
                               description="用户浏览器User-Agent/User browser User-Agent")):
     """
     # [中文]
@@ -705,7 +705,7 @@ async def generate_xbogus(request: Request,
             summary="提取列表用户id/Extract list user id")
 async def get_sec_user_id(request: Request,
                           url: str = Query(
-                              examples={"example": {"value": "https://www.tiktok.com/@tiktok"}},
+                              openapi_examples={"example": {"value": "https://www.tiktok.com/@tiktok"}},
                               description="用户主页链接/User homepage link")):
     """
     # [中文]
@@ -747,7 +747,7 @@ async def get_sec_user_id(request: Request,
              summary="提取列表用户id/Extract list user id")
 async def get_all_sec_user_id(request: Request,
                               url: List[str] = Body(
-                                  examples={"example": {"value": ["https://www.tiktok.com/@tiktok"]}},
+                                  openapi_examples={"example": {"value": ["https://www.tiktok.com/@tiktok"]}},
                                   description="用户主页链接/User homepage link")):
     """
     # [中文]
@@ -789,7 +789,7 @@ async def get_all_sec_user_id(request: Request,
             summary="提取单个作品id/Extract single video id")
 async def get_aweme_id(request: Request,
                        url: str = Query(
-                           examples={"example": {"value": "https://www.tiktok.com/@owlcitymusic/video/7218694761253735723"}},
+                           openapi_examples={"example": {"value": "https://www.tiktok.com/@owlcitymusic/video/7218694761253735723"}},
                            description="作品链接/Video link")):
     """
     # [中文]
@@ -831,7 +831,7 @@ async def get_aweme_id(request: Request,
              summary="提取列表作品id/Extract list video id")
 async def get_all_aweme_id(request: Request,
                            url: List[str] = Body(
-                               examples={"example": {"value": ["https://www.tiktok.com/@owlcitymusic/video/7218694761253735723"]}},
+                               openapi_examples={"example": {"value": ["https://www.tiktok.com/@owlcitymusic/video/7218694761253735723"]}},
                                description="作品链接/Video link")):
     """
     # [中文]
@@ -873,7 +873,7 @@ async def get_all_aweme_id(request: Request,
             summary="获取用户unique_id/Get user unique_id")
 async def get_unique_id(request: Request,
                         url: str = Query(
-                            examples={"example": {"value": "https://www.tiktok.com/@tiktok"}},
+                            openapi_examples={"example": {"value": "https://www.tiktok.com/@tiktok"}},
                             description="用户主页链接/User homepage link")):
     """
     # [中文]
@@ -915,7 +915,7 @@ async def get_unique_id(request: Request,
              summary="获取列表unique_id/Get list unique_id")
 async def get_all_unique_id(request: Request,
                             url: List[str] = Body(
-                                examples={"example": {"value": ["https://www.tiktok.com/@tiktok"]}},
+                                openapi_examples={"example": {"value": ["https://www.tiktok.com/@tiktok"]}},
                                 description="用户主页链接/User homepage link")):
     """
     # [中文]

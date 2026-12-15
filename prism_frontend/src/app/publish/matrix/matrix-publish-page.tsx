@@ -155,6 +155,17 @@ interface PublishPlan {
   useAiTagGroups: boolean    // 发布时让不同账号自动使用不同组（按账号轮转）
 }
 
+// 这三个平台默认只存草稿：配置面板未开启或开关未写入时，提交也不能变成真实发布。
+function withDraftDefault(enabled: Record<string, any>, platforms: readonly string[]) {
+  const result = { ...enabled }
+  for (const platform of ["douyin", "bilibili", "channels"]) {
+    if (!platforms.includes(platform)) continue
+    result[platform] = { ...(result[platform] || {}), save_as_draft: result[platform]?.save_as_draft ?? true }
+    if (platform === "channels") result[platform].action = result[platform].action || "draft"
+  }
+  return result
+}
+
 export default function PublishPage({ initialPlatform }: { initialPlatform?: PlatformKey }) {
   const { toast } = useToast()
   const queryClient = useQueryClient()
@@ -922,7 +933,10 @@ export default function PublishPage({ initialPlatform }: { initialPlatform?: Pla
         allow_duplicate_publish: plan.allowDuplicatePublish,
         dedup_window_days: plan.dedupWindowDays,
         // 🆕 NEW: 每平台专属配置（抖音/快手/小红书/B站/视频号面板，写入 platformSettings）
-        platform_settings: Object.fromEntries(Object.entries(plan.platformSettings || {}).filter(([platform]) => plan.platforms.includes(platform as PlatformKey) && plan.platformConfigEnabled?.[platform as PlatformKey] === true)),
+        platform_settings: withDraftDefault(
+          Object.fromEntries(Object.entries(plan.platformSettings || {}).filter(([platform]) => plan.platforms.includes(platform as PlatformKey) && plan.platformConfigEnabled?.[platform as PlatformKey] === true)),
+          plan.platforms,
+        ),
         // 🆕 NEW: AI 多组标签/话题 — 发布时按账号自动轮转使用素材 ai_tag_groups 的不同组
         use_ai_tag_groups: Boolean(plan.useAiTagGroups),
         // 🆕 NEW: 抖音发布选项 (仅抖音平台)
@@ -1119,7 +1133,7 @@ export default function PublishPage({ initialPlatform }: { initialPlatform?: Pla
               ) : (
                 <Send className="mr-2 h-4 w-4" />
               )}
-              立即发布
+              提交所选任务
             </Button>
           </div>
         }

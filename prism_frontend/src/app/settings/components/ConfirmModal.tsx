@@ -52,7 +52,7 @@ export function ConfirmModal({
 
   return (
     <AlertDialog open={open} onOpenChange={(isOpen) => !isOpen && handleCancel()}>
-      <AlertDialogContent className="border border-border/70 bg-card">
+      <AlertDialogContent className="border border-border bg-black">
         <AlertDialogHeader>
           <AlertDialogTitle className="text-foreground">{title}</AlertDialogTitle>
           <AlertDialogDescription className="text-foreground/70">{description}</AlertDialogDescription>
@@ -83,8 +83,8 @@ export function ConfirmModal({
             disabled={!canConfirm}
             className={
               variant === "danger"
-                ? "bg-destructive text-foreground hover:bg-destructive/90"
-                : "bg-primary text-primary-foreground hover:bg-primary/90"
+                ? "border border-border bg-black text-destructive hover:bg-accent hover:text-destructive"
+                : "border border-border bg-black text-white hover:bg-accent hover:text-white"
             }
           >
             确认

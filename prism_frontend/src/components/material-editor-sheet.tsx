@@ -27,6 +27,7 @@ import { Loader2, Sparkles, Wand2, ImageIcon, X, UploadCloud } from "lucide-reac
 import { EditableHistoryInput } from "@/components/editable-history-input"
 import { parseMaterialAIResult } from "@/lib/material-ai-result"
 import { backendBaseUrl } from "@/lib/env"
+import { randomId } from "@/lib/random-id"
 import { cn } from "@/lib/utils"
 
 interface Material {
@@ -60,6 +61,13 @@ interface MaterialEditorSheetProps {
     onSave: (data: MaterialEditorSaveData) => Promise<void>
     mode?: "edit" | "create" | "batch"
     showGroupSelector?: boolean
+}
+
+// 同一平台需上传两张封面的位置；key 与发布时的平台配置字段一致
+const DUAL_COVER_SLOTS: Record<string, { key: string; label: string; orientation?: "portrait" | "landscape" }[]> = {
+    douyin: [{ key: "cover_landscape", label: "横封面 4:3", orientation: "landscape" }, { key: "cover_portrait", label: "竖封面 3:4", orientation: "portrait" }],
+    bilibili: [{ key: "cover_4x3", label: "首页推荐封面 4:3", orientation: "landscape" }, { key: "cover_16x9", label: "个人空间封面 16:9", orientation: "landscape" }],
+    wechat: [{ key: "cover_3x4", label: "个人主页卡片封面 3:4", orientation: "portrait" }, { key: "cover_4x3", label: "分享卡片封面 4:3", orientation: "landscape" }],
 }
 
 export function MaterialEditorContent({
@@ -126,7 +134,9 @@ export function MaterialEditorContent({
     const [coverPreviewOpen, setCoverPreviewOpen] = useState(false)
     const [coverToDelete, setCoverToDelete] = useState<{ id: string; path: string } | null>(null)
     const [deletingCover, setDeletingCover] = useState(false)
-    type MaterialPreset = { name: string; platform: string; data: { form?: Partial<typeof editForm>; coverPrompt?: string; coverAspect?: "3:4" | "4:3" | null } }
+    type MaterialPreset = { name: string; platform: string; data: { form?: Partial<typeof editForm>; coverPrompt?: string; coverAspect?: "3:4" | "4:3" | null; settings?: Record<string, string> } }
+    // 同一平台需要两张封面时（抖音横/竖、B站首页/个人空间、视频号主页/分享卡片），预设里分别指定，发布时写入该平台配置
+    const [presetSettings, setPresetSettings] = useState<Record<string, string>>({})
     const [presets, setPresets] = useState<Record<string, MaterialPreset>>({})
     const [activePreset, setActivePreset] = useState("default")
     const [presetName, setPresetName] = useState("")
@@ -267,7 +277,7 @@ export function MaterialEditorContent({
     useEffect(() => {
         if (!material?.id || mode !== "edit" || initialData || hideFooter) return
         const key = `materialEditorDraft:${material.id}:${activePreset}`
-        const snapshot = JSON.stringify({ ...editForm, updateDiskFile, ...(activePreset !== "default" ? { coverPrompt, coverAspectOverride, presetPlatform } : {}) })
+        const snapshot = JSON.stringify({ ...editForm, updateDiskFile, ...(activePreset !== "default" ? { coverPrompt, coverAspectOverride, presetPlatform, presetSettings } : {}) })
         if (hydratedDraftRef.current !== key) {
             hydratedDraftRef.current = key
             savedSnapshotRef.current = snapshot
@@ -286,7 +296,7 @@ export function MaterialEditorContent({
                     if (activePreset === "default") {
                         await saveCurrent(data)
                     } else {
-                        const preset = { name: presets[activePreset]?.name || "平台预设", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride } }
+                        const preset = { name: presets[activePreset]?.name || "平台预设", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride, settings: presetSettings } }
                         const response = await fetch(`${backendBaseUrl}/api/v1/files/${material.id}/presets/${activePreset}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(preset) })
                         if (!response.ok) throw new Error("预设保存失败")
                     }
@@ -302,7 +312,7 @@ export function MaterialEditorContent({
             disposed = true
             clearTimeout(timer)
         }
-    }, [editForm, coverPrompt, updateDiskFile, material?.id, mode, initialData, hideFooter, activePreset, presets, presetPlatform, coverAspectOverride])
+    }, [editForm, coverPrompt, updateDiskFile, material?.id, mode, initialData, hideFooter, activePreset, presets, presetPlatform, coverAspectOverride, presetSettings])
 
     useEffect(() => {
         setFirstFrameSrc("")
@@ -334,6 +344,7 @@ export function MaterialEditorContent({
         if (presetForm) setEditForm(prev => ({ ...prev, ...presetForm, cover_image: presetForm.cover_image || "" }))
         setCoverPrompt(preset.data.coverPrompt || "")
         setCoverAspectOverride(preset.data.coverAspect || null)
+        setPresetSettings(preset.data.settings || {})
     }, [initialPresetId, presets])
 
     const coverSrc = useMemo(() => {
@@ -463,6 +474,8 @@ export function MaterialEditorContent({
         return () => URL.revokeObjectURL(url)
     }, [referenceImage])
 
+    const explicitTags = [...new Set(Array.from(editForm.description.matchAll(/#([^\s#，,。；;！？!?]+)/gu), match => match[1]))]
+
     const handleAIGenerate = async (field: 'title' | 'desc' | 'tags' | 'both') => {
         if (!editForm.description.trim() && !editForm.title.trim() && !editForm.tags.trim()) {
             toast({ title: "请补充素材内容", description: "请先输入内容说明、标题或标签，帮助 AI 理解素材" })
@@ -471,6 +484,13 @@ export function MaterialEditorContent({
         setAiGenerating(field)
 
         try {
+            if (field === 'tags' && explicitTags.length) {
+                const tags = explicitTags.join(" ")
+                setEditForm(prev => ({ ...prev, tags }))
+                await recordTextHistory({ tags })
+                toast({ title: "已采用明确标注的标签", description: "内容说明中的 # 标签已原样填入，不再让 AI 改写。" })
+                return
+            }
             const instructions = {
                 title: "生成一个准确、吸引人的短视频标题，10-27字；只输出标题，不加引号或表情。",
                 desc: "生成简洁的短视频描述；只输出描述，不加表情。",
@@ -485,7 +505,7 @@ export function MaterialEditorContent({
                 editForm.note.trim() && `补充要求：${editForm.note.trim()}`,
                 `文件名（仅辅助，随机编号不代表内容）：${editForm.filename || material?.filename || ""}`,
             ].filter(Boolean).join("\n")
-            const prompt = `根据下面的用户信息生成内容，优先遵循内容说明，不编造事实，不添加无关的品牌或游戏名称。\n${instructions[field]}\n${context}`
+            const prompt = `根据下面的用户信息生成内容，优先遵循内容说明，不编造事实，不添加无关的品牌或游戏名称。${explicitTags.length ? `内容说明中的 # 标签已由用户指定，标签必须保持为：${explicitTags.map(tag => `#${tag}`).join(" ")}；不得替换或增补。` : ""}\n${instructions[field]}\n${context}`
 
             const response = await fetch(`${backendBaseUrl}/api/v1/ai/chat`, {
                 method: 'POST',
@@ -515,8 +535,8 @@ export function MaterialEditorContent({
 
             if (field === 'both') {
                 const parsed = JSON.parse(content.trim().replace(/^```(?:json)?\s*/, "").replace(/\s*```$/, ""))
-                if (typeof parsed.title !== "string" || !parsed.title.trim() || !Array.isArray(parsed.tags) || !parsed.tags.every((tag: unknown) => typeof tag === "string")) throw new Error("模型返回格式不正确，请重试")
-                const candidate = { title: parsed.title.trim(), tags: normalizeTags(parsed.tags.join(" ")).join(" ") }
+                if (typeof parsed.title !== "string" || !parsed.title.trim() || (!explicitTags.length && (!Array.isArray(parsed.tags) || !parsed.tags.every((tag: unknown) => typeof tag === "string")))) throw new Error("模型返回格式不正确，请重试")
+                const candidate = { title: parsed.title.trim(), tags: explicitTags.length ? explicitTags.join(" ") : normalizeTags(parsed.tags.join(" ")).join(" ") }
                 setEditForm(prev => ({ ...prev, ...candidate }))
                 await recordTextHistory(candidate)
             } else if (field === 'title') {
@@ -604,11 +624,18 @@ export function MaterialEditorContent({
         aiFillBusyRef.current = true
         setAiGenerating("selected")
         try {
+            if (targets.length === 1 && targets[0] === "tags" && explicitTags.length) {
+                const tags = explicitTags.join(" ")
+                setEditForm(prev => ({ ...prev, tags }))
+                await recordTextHistory({ tags })
+                toast({ title: "已采用明确标注的标签", description: "内容说明中的 # 标签已原样填入。" })
+                return
+            }
             const schemaExample = JSON.stringify({ ...(targets.includes("title") ? { title: "标题文本" } : {}), ...(targets.includes("tags") ? { tags: ["标签一", "标签二"] } : {}), ...(targets.includes("cover") ? { coverPrompt: "封面设计提示词" } : {}) })
             const requested = targets.map(target => ({ title: "title：10-27字标题", tags: "tags：1-4个标签的字符串数组", cover: "coverPrompt：结合视频主体、构图、光影、配色和标题安全区的中文封面设计提示词" })[target]).join("；")
             const response = await fetch(`${backendBaseUrl}/api/v1/ai/chat`, {
                 method: "POST", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ structured_output: true, stream: false, messages: [{ role: "user", content: `根据内容说明生成所选项目，只输出 JSON 对象，字段必须与此模板一致：${schemaExample}。生成要求：${requested}。不编造事实，不添加无关品牌。封面提示词要求保留参考图主体，不生成水印。${platformContext}\n内容说明：${editForm.description.trim()}\n封面额外要求：${coverPrompt}` }] }),
+                body: JSON.stringify({ structured_output: true, stream: false, messages: [{ role: "user", content: `根据内容说明生成所选项目，只输出 JSON 对象，字段必须与此模板一致：${schemaExample}。生成要求：${requested}。不编造事实，不添加无关品牌。${explicitTags.length ? `内容说明中的 # 标签已由用户指定，标签必须保持为：${explicitTags.map(tag => `#${tag}`).join(" ")}；不得替换或增补。` : ""}封面提示词要求保留参考图主体，不生成水印。${platformContext}\n内容说明：${editForm.description.trim()}\n封面额外要求：${coverPrompt}` }] }),
             })
             const payload = await response.json()
             if (!response.ok) throw new Error(payload?.detail || "生成失败")
@@ -616,11 +643,11 @@ export function MaterialEditorContent({
             if (typeof content !== "string") throw new Error("模型未返回有效内容")
             const result = parseMaterialAIResult(content)
             if (targets.includes("title") && (typeof result.title !== "string" || !result.title.trim())) throw new Error("模型未返回标题")
-            if (targets.includes("tags") && (!Array.isArray(result.tags) || !result.tags.every((tag: unknown) => typeof tag === "string"))) throw new Error("模型未返回有效标签")
+            if (targets.includes("tags") && !explicitTags.length && (!Array.isArray(result.tags) || !result.tags.every((tag: unknown) => typeof tag === "string"))) throw new Error("模型未返回有效标签")
             if (targets.includes("cover") && (typeof result.coverPrompt !== "string" || !result.coverPrompt.trim())) throw new Error("模型未返回封面提示词")
             const candidate = {
                 ...(targets.includes("title") ? { title: result.title.trim() } : {}),
-                ...(targets.includes("tags") ? { tags: [...new Set<string>(result.tags.map((tag: string) => tag.trim().replace(/^#/, "")).filter(Boolean))].slice(0, 4).join(" ") } : {}),
+                ...(targets.includes("tags") ? { tags: explicitTags.length ? explicitTags.join(" ") : [...new Set<string>(result.tags.map((tag: string) => tag.trim().replace(/^#/, "")).filter(Boolean))].slice(0, 4).join(" ") } : {}),
             }
             setEditForm(prev => ({ ...prev, ...candidate }))
             if (candidate.title || candidate.tags) await recordTextHistory(candidate)
@@ -638,7 +665,7 @@ export function MaterialEditorContent({
         setLocalIsSaving(true)
         try {
             if (activePreset !== "default" && material?.id) {
-                const response = await fetch(`${backendBaseUrl}/api/v1/files/${material.id}/presets/${activePreset}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: presets[activePreset]?.name || "平台预设", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride } }) })
+                const response = await fetch(`${backendBaseUrl}/api/v1/files/${material.id}/presets/${activePreset}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: presets[activePreset]?.name || "平台预设", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride, settings: presetSettings } }) })
                 if (!response.ok) throw new Error("预设保存失败")
                 setAutoSaveStatus("预设已保存")
                 return
@@ -754,19 +781,20 @@ export function MaterialEditorContent({
                                 if (activePreset === "default") {
                                     await saveCallbackRef.current({ ...editForm, group: editForm.group === "none" ? "" : editForm.group, updateDiskFile, autoSave: true })
                                 } else {
-                                    const response = await fetch(`${backendBaseUrl}/api/v1/files/${material.id}/presets/${activePreset}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: presets[activePreset]?.name || "平台预设", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride } }) })
+                                    const response = await fetch(`${backendBaseUrl}/api/v1/files/${material.id}/presets/${activePreset}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: presets[activePreset]?.name || "平台预设", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride, settings: presetSettings } }) })
                                     if (!response.ok) throw new Error("预设保存失败")
                                 }
                             } catch {
                                 toast({ title: "当前预设保存失败", description: "请重试后切换预设", variant: "destructive" })
                                 return
                             }
-                            setPresets(prev => ({ ...prev, [activePreset]: { name: prev[activePreset]?.name || "通用配置", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride } } }))
+                            setPresets(prev => ({ ...prev, [activePreset]: { name: prev[activePreset]?.name || "通用配置", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride, settings: presetSettings } } }))
                             const target = presets[value]
                             setActivePreset(value)
                             setPresetPlatform(target?.platform || "all")
                             setCoverPlatform(target?.platform || "all")
                             setCoverAspectOverride(target?.data.coverAspect || null)
+                            setPresetSettings(target?.data.settings || {})
                             setCoverPrompt(target?.data.coverPrompt || "")
                             const targetForm = target?.data.form
                             if (targetForm) setEditForm(prev => ({ ...prev, ...targetForm, cover_image: targetForm.cover_image || "" }))
@@ -778,17 +806,39 @@ export function MaterialEditorContent({
                             <Input placeholder="新预设名称，如：抖音日常版" value={presetName} onChange={event => setPresetName(event.target.value)} />
                             <Button className="shrink-0 bg-white text-black hover:bg-zinc-200" disabled={!presetName.trim()} onClick={async () => {
                                 if (!material?.id) return
-                                const id = crypto.randomUUID()
-                                const preset = { name: presetName.trim(), platform: coverPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride } }
+                                const id = randomId()
+                                const preset = { name: presetName.trim(), platform: coverPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride, settings: presetSettings } }
                                 try {
                                     const response = await fetch(`${backendBaseUrl}/api/v1/files/${material.id}/presets/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(preset) })
                                     if (!response.ok) throw new Error("创建预设失败")
-                                    setPresets(prev => ({ ...prev, [id]: preset, [activePreset]: { name: prev[activePreset]?.name || "通用配置", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride } } }))
+                                    setPresets(prev => ({ ...prev, [id]: preset, [activePreset]: { name: prev[activePreset]?.name || "通用配置", platform: presetPlatform, data: { form: editForm, coverPrompt, coverAspect: coverAspectOverride, settings: presetSettings } } }))
                                     setActivePreset(id); setPresetPlatform(coverPlatform); setPresetName("")
                                 } catch { toast({ title: "创建预设失败", variant: "destructive" }) }
                             }}>新增预设</Button>
                         </div>
-                        {activePreset !== "default" ? <Select value={presetPlatform} onValueChange={value => { setPresetPlatform(value); setCoverPlatform(value) }}><SelectTrigger aria-label="预设适用平台"><SelectValue /></SelectTrigger><SelectContent>{[["all", "全平台"], ["douyin", "抖音"], ["xiaohongshu", "小红书"], ["bilibili", "B站"], ["kuaishou", "快手"], ["wechat", "视频号"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["instagram", "Instagram"]].map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent></Select> : null}
+                        {activePreset !== "default" ? <Select value={presetPlatform} onValueChange={value => { setPresetPlatform(value); setCoverPlatform(value); setPresetSettings({}) }}><SelectTrigger aria-label="预设适用平台"><SelectValue /></SelectTrigger><SelectContent>{[["all", "全平台"], ["douyin", "抖音"], ["xiaohongshu", "小红书"], ["bilibili", "B站"], ["kuaishou", "快手"], ["wechat", "视频号"], ["tiktok", "TikTok"], ["youtube", "YouTube"], ["instagram", "Instagram"]].map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent></Select> : null}
+                        {activePreset !== "default" && DUAL_COVER_SLOTS[presetPlatform] ? <div className="space-y-3 rounded-lg border border-border/60 p-3">
+                            <Label className="text-xs">本平台需要两张封面</Label>
+                            {DUAL_COVER_SLOTS[presetPlatform].map(slot => {
+                                const value = presetSettings[slot.key] || ""
+                                return <div key={slot.key} className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2 text-xs">
+                                        <span>{slot.label}<span className="ml-1 text-muted-foreground">{value ? "已指定" : "未指定，沿用平台配置"}</span></span>
+                                        <span className="flex gap-1">
+                                            <Button type="button" size="sm" variant="secondary" disabled={!editForm.cover_image} onClick={() => setPresetSettings(prev => ({ ...prev, [slot.key]: editForm.cover_image }))}>用当前封面</Button>
+                                            {value ? <Button type="button" size="sm" variant="ghost" onClick={() => setPresetSettings(prev => { const next = { ...prev }; delete next[slot.key]; return next })}>清除</Button> : null}
+                                        </span>
+                                    </div>
+                                    <div className="flex gap-2 overflow-x-auto pb-1">
+                                        {coverLibrary.items.filter(item => !slot.orientation || item.orientation === slot.orientation).map(item => <button key={item.id} type="button" aria-label={`${slot.label}使用此封面`} aria-pressed={value === item.path} onClick={() => setPresetSettings(prev => ({ ...prev, [slot.key]: item.path }))} className={cn("shrink-0 overflow-hidden rounded-md border-2", value === item.path ? "border-blue-400" : "border-transparent")}>
+                                            <Image src={`${backendBaseUrl}/getFile?filename=${encodeURIComponent(item.path)}`} alt="封面" width={96} height={72} className="h-16 w-auto bg-zinc-900 object-contain" unoptimized />
+                                        </button>)}
+                                        {!coverLibrary.items.length ? <span className="text-[11px] text-muted-foreground">封面库为空，先在下方封面工坊上传或裁切。</span> : null}
+                                    </div>
+                                </div>
+                            })}
+                            <p className="text-[11px] text-muted-foreground">两张分别上传到平台对应位置，优先于「平台专属配置」里的同名封面；未指定的一张沿用平台配置。</p>
+                        </div> : null}
                         <p className="text-xs text-muted-foreground">每份预设独立保存标题、标签、内容说明与封面。新预设复制当前配置。</p>
                     </div> : null}
 

@@ -125,7 +125,17 @@ async def get_file(
         if file_path.is_absolute() and file_path.exists():
             target_file = file_path
         else:
-            # 2. 尝试在 VIDEO_FILES_DIR 中查找（支持子路径，如 "covers/xxx.png"）
+            # 2. 在素材目录中查找（视频/图片/封面三个子目录 + 历史目录，支持 "covers/x.png" 这类子路径）
+            try:
+                from fastapi_app.services import storage_locations
+
+                for candidate in storage_locations.candidate_paths(raw):
+                    if candidate.is_file():
+                        target_file = candidate
+                        break
+            except Exception:
+                target_file = None
+
             video_dir = Path(settings.VIDEO_FILES_DIR)
 
             # 2.1 Windows 绝对路径（如 D:\...\videoFile\xxx.mp4）在 Linux/WSL 下不被识别为 absolute
@@ -134,18 +144,28 @@ async def get_file(
                 if mapped:
                     target_file = mapped
 
-            try:
-                candidate = (video_dir / file_path).resolve()
-                if str(candidate).startswith(str(video_dir.resolve())) and candidate.exists():
-                    target_file = candidate
-            except Exception:
-                target_file = None
-
-            # 3. 兼容旧逻辑：仅按文件名查找
             if not target_file:
-                possible_file = video_dir / file_path.name
-                if possible_file.exists():
-                    target_file = possible_file
+                try:
+                    candidate = (video_dir / file_path).resolve()
+                    if str(candidate).startswith(str(video_dir.resolve())) and candidate.exists():
+                        target_file = candidate
+                except Exception:
+                    target_file = None
+
+            # 3. 兼容旧逻辑：仅按文件名查找（依次尝试各素材目录）
+            if not target_file:
+                search_dirs = [video_dir]
+                try:
+                    from fastapi_app.services import storage_locations
+
+                    search_dirs = list(storage_locations.resolve_roots().values()) + [video_dir]
+                except Exception:
+                    pass
+                for base in search_dirs:
+                    possible_file = base / file_path.name
+                    if possible_file.exists():
+                        target_file = possible_file
+                        break
         
         if not target_file:
             logger.warning(f"文件不存在: {raw}")

@@ -87,10 +87,16 @@ class _AsyncDrivers:
 
     async def start(self):
         from playwright.async_api import async_playwright as firefox_driver
+        # Firefox 的启动器层沙箱（SB::LA::SpawnTarget）只能靠 MOZ_DISABLE_*_SANDBOX
+        # 环境变量关闭，且必须在 driver 启动之前设置（driver 会快照进程环境）。
+        # 统一在这里套住，所有调用方（auth / crawler / factory / backend）一次覆盖。
+        from myUtils.launch_sandbox import firefox_sandbox_environment
+
         try:
             chromium = await _patchright_async().start()
             self._drivers.append(chromium)
-            firefox = await firefox_driver().start()
+            with firefox_sandbox_environment():
+                firefox = await firefox_driver().start()
             self._drivers.append(firefox)
             return _EngineRouter(chromium, firefox, self)
         except BaseException:

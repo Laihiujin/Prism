@@ -34,20 +34,21 @@ except Exception:
 
 
 def _resolve_browser_executable() -> Optional[str]:
-    """Resolve a usable Chromium/Chrome binary path."""
+    """只接受项目内 Chromium 组件。系统浏览器和 Chrome for Testing 不算。"""
+    from tools import project_browsers
+
     explicit_path = str(LOCAL_CHROME_PATH).strip() if LOCAL_CHROME_PATH else ""
+    if explicit_path and project_browsers.is_project_executable(explicit_path):
+        return explicit_path
     if explicit_path:
-        configured = Path(explicit_path)
-        if configured.exists():
-            return str(configured)
-        logger.warning(f"[Login] LOCAL_CHROME_PATH not found: {configured}. Falling back to auto-detect.")
+        logger.warning("[Login] LOCAL_CHROME_PATH is not a project browser component; ignoring it.")
 
     try:
         detected = get_chrome_executable()
-        if detected and Path(detected).exists():
+        if detected and project_browsers.is_project_executable(detected):
             return detected
     except FileNotFoundError as e:
-        logger.warning(f"[Login] Auto-detect browser failed: {e}")
+        logger.warning(f"[Login] No project Chromium component: {e}")
     except Exception as e:
         logger.warning(f"[Login] Unexpected browser detection error: {e}")
 
@@ -57,21 +58,42 @@ def _resolve_browser_executable() -> Optional[str]:
 class PlaywrightLoginManager:
     @staticmethod
     async def create_browser(session_id: str):
+        from myUtils.launch_sandbox import prepare_chromium_launch
+
         p = await async_playwright().start()
-        launch_args = {"headless": PLAYWRIGHT_HEADLESS, "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
         executable_path = _resolve_browser_executable()
-        if executable_path:
-            launch_args["executable_path"] = executable_path
-            logger.info(f"[Login] Using browser executable: {executable_path}")
-        else:
-            logger.info("[Login] Using bundled Playwright Chromium (no local browser configured)")
-        browser = await p.chromium.launch(**launch_args)
-        context = await browser.new_context(
-            viewport={'width': 1280, 'height': 800},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        if not executable_path:
+            await p.stop()
+            raise RuntimeError(
+                "没有可用的项目内 Chromium 组件，无法打开登录浏览器"
+                "（不会改用系统 Chrome 或 Playwright 自带浏览器）。"
+                "请在 设置 → 浏览器管理 下载 Chromium 组件。"
+            )
+        # 沙箱统一收口：不在 args 里写 --no-sandbox；容器里以 root 跑时先降权。
+        # 也不注入 init script：patchright+chromium 下会打断 page.goto。
+        launch_args, effective_exe = prepare_chromium_launch(
+            {
+                "headless": PLAYWRIGHT_HEADLESS,
+                "args": ["--disable-blink-features=AutomationControlled"],
+                "executable_path": executable_path,
+            },
+            executable_path=executable_path,
         )
-        await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        page = await context.new_page()
+        launch_args["executable_path"] = effective_exe
+        logger.info("[Login] Using project Chromium component")
+        try:
+            browser = await p.chromium.launch(**launch_args)
+            context = await browser.new_context(
+                viewport={'width': 1280, 'height': 800},
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            )
+            page = await context.new_page()
+        except Exception:
+            try:
+                await p.stop()
+            except Exception:
+                pass
+            raise
         PLAYWRIGHT_SESSIONS[session_id] = {
             "playwright": p,
             "browser": browser,
@@ -99,7 +121,13 @@ def _b64_png_from_buffer(buf: bytes) -> str:
 
 
 class BilibiliLoginService:
-    """B站（API方式扫码）"""
+    """B站（API方式扫码）
+
+    ⚠️【已废弃·不参与实际链路】仅被本文件末尾的 LOGIN_SERVICES 映射表引用，
+    该映射表与 get_login_service() 均无调用方。实际登录请看
+    app_new/platforms/bilibili.py。B 站 biliup 路由用的是 services_v2.py
+    的 BilibiliLoginServiceV2，也不是本类。改动本类不会影响线上登录。
+    """
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         async with httpx.AsyncClient() as client:
@@ -171,7 +199,12 @@ class BilibiliLoginService:
 
 
 class XiaohongshuLoginService:
-    """小红书（Playwright扫码）"""
+    """小红书（Playwright扫码）
+
+    ⚠️【已废弃·不参与实际链路】仅被本文件末尾的 LOGIN_SERVICES 映射表引用，
+    该映射表与 get_login_service() 均无调用方。实际登录请看
+    app_new/platforms/xiaohongshu.py。改动本类不影响线上登录。
+    """
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         session_id = str(uuid.uuid4())
@@ -394,7 +427,12 @@ class XiaohongshuLoginService:
 
 
 class DouyinLoginService:
-    """抖音（Playwright扫码）"""
+    """抖音（Playwright扫码）
+
+    ⚠️【已废弃·不参与实际链路】仅被本文件末尾的 LOGIN_SERVICES 映射表引用，
+    该映射表与 get_login_service() 均无调用方。实际登录请看
+    app_new/platforms/douyin.py。改动本类不影响线上登录。
+    """
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         session_id = str(uuid.uuid4())
@@ -510,8 +548,14 @@ class DouyinLoginService:
             has_user = bool(user_info.get("user_id"))
 
             if is_on_creator and not on_login_page and (auth_cookies or has_user):
+                from utils.douyin_login_identity import poll_douyin_web_identity_sync, has_douyin_web_identity
+                if not await poll_douyin_web_identity_sync(session):
+                    return {"status": "waiting"}
+                cookies_list = await session["context"].cookies()
+                cookies_dict = {c["name"]: c["value"] for c in cookies_list}
                 try:
                     full_state = await session["context"].storage_state()
+                    full_state["douyin_http_identity"] = {"ready": has_douyin_web_identity(cookies_list)}
                 except Exception as e:
                     logger.error(f"[Douyin] storage_state failed: {e}")
                     full_state = None
@@ -639,7 +683,13 @@ class DouyinLoginService:
 
 
 class KuaishouLoginService:
-    """快手（Playwright扫码）"""
+    """快手（Playwright扫码）
+
+    ⚠️【已废弃·不参与实际链路】仅被本文件末尾的 LOGIN_SERVICES 映射表引用，
+    该映射表与 get_login_service() 均无调用方。实际快手扫码走
+    app_new/platforms/kuaishou.py::KuaishouAdapter（经 automation_worker）。
+    排查「快手二维码出不来」时请改那边的代码，改本类不会有任何效果。
+    """
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         session_id = str(uuid.uuid4())
@@ -762,7 +812,12 @@ class KuaishouLoginService:
 
 
 class TencentLoginService:
-    """视频号（Playwright扫码）"""
+    """视频号（Playwright扫码）
+
+    ⚠️【已废弃·不参与实际链路】仅被本文件末尾的 LOGIN_SERVICES 映射表引用，
+    该映射表与 get_login_service() 均无调用方。实际登录请看
+    app_new/platforms/tencent.py。改动本类不影响线上登录。
+    """
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         session_id = str(uuid.uuid4())
@@ -848,6 +903,9 @@ class TencentLoginService:
     def get_sse_type() -> Optional[str]: return None
 
 
+# ⚠️【已废弃】旧版登录服务映射表。全仓库没有任何调用方：
+# 实际链路是 router.py → automation_worker.client → worker.py → app_new/platforms/*.py。
+# 下方这些类已标注为死代码，请勿新增依赖；新增平台请直接实现 app_new 适配器。
 LOGIN_SERVICES = {
     PlatformType.BILIBILI: BilibiliLoginService,
     PlatformType.XIAOHONGSHU: XiaohongshuLoginService,
@@ -858,4 +916,5 @@ LOGIN_SERVICES = {
 
 
 def get_login_service(platform: PlatformType):
+    """⚠️【已废弃】零调用。真实实现请见 app_new/platforms/*.py。"""
     return LOGIN_SERVICES[platform]

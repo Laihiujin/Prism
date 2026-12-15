@@ -61,9 +61,8 @@ const CATEGORY_TABS = [
 ]
 
 const BROWSER_COMPONENTS = [
-    { id: "chromium", name: "Chrome for Testing", description: "Google Chrome for Testing 浏览器，由 Patchright 驱动；安装到 runtime-data。", platform: "macOS / Windows / Linux" },
-    { id: "firefox", name: "Firefox", description: "Firefox 浏览器，使用 Playwright 驱动，可与 Chrome for Testing 并存。", platform: "macOS / Windows / Linux" },
-    { id: "patchright", name: "Patchright 自动化驱动", description: "驱动上面的 Chrome for Testing，并非另一份浏览器。", platform: "macOS / Windows / Linux" },
+    { id: "firefox", name: "Firefox", description: "Firefox 浏览器，使用 Playwright 驱动，与 Google Chrome 并存。", platform: "macOS / Windows / Linux" },
+    { id: "patchright", name: "Patchright 自动化驱动", description: "项目 Chromium 自动化驱动；不启用 Chrome for Testing。", platform: "macOS / Windows / Linux" },
 ]
 
 function DevToolsGrid({
@@ -173,6 +172,21 @@ export default function ToolsPage() {
         } finally { setProviderAction((prev) => ({ ...prev, [key]: false })) }
     }
 
+    const [chromeOpening, setChromeOpening] = useState(false)
+    const [chromeDesktop, setChromeDesktop] = useState<string | null>(null)
+    const openChrome = async () => {
+        setChromeOpening(true)
+        try {
+            const response = await fetch(`${base}/api/v1/tool-catalog/open_google_chrome_linux`, {method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})
+            const value = await response.json()
+            const result = value.result
+            if (!response.ok || !result?.success) throw Error(result?.error || "Chrome 启动失败")
+            setChromeDesktop(result.desktop_url || null)
+            toast({title:"Chrome 已在原 VNC 桌面打开",description:"未切换平台偏好，未复制账号。"})
+        } catch (error) { toast({variant:"destructive",title:"启动失败",description:error instanceof Error ? error.message : "请求失败"}) }
+        finally { setChromeOpening(false) }
+    }
+
     const renderBrowserTools = () => {
         const providers = (browserRuntime?.providerRegistry?.providers || []).filter(
             (p: any) => p?.installable && p?.userSelectable && p?.compatible && p?.id !== "persona"
@@ -211,6 +225,7 @@ export default function ToolsPage() {
                             const busy = Object.keys(providerAction).some((k) => providerAction[k] && k.endsWith(`:${provider.id}`))
                             return (
                                 <div key={provider.id} className={experimental ? "rounded-xl border border-amber-500/40 bg-card p-4" : "rounded-xl border border-border/70 bg-card p-4"}>
+                                    {provider.id === "google-chrome-linux" && <div className="mb-3 space-y-2"><p className="text-xs text-muted-foreground">Google 官方下载到项目组件目录；与 Firefox 并存，不默认切换。使用原有 VNC，不创建新项目。</p><Button size="sm" variant="outline" disabled={!installed || chromeOpening || busy} onClick={() => void openChrome()}>{chromeOpening ? "正在打开…" : "启动 Chrome"}</Button>{chromeDesktop && <a className="ml-3 text-sm underline" href={chromeDesktop} target="_blank" rel="noopener noreferrer">打开原 VNC 桌面</a>}</div>}
                                     <div className="flex flex-wrap items-center justify-between gap-3">
                                         <div className="font-medium text-foreground">{provider.name}</div>
                                         <div className="flex flex-wrap gap-1.5">
@@ -494,6 +509,7 @@ export default function ToolsPage() {
                         className="rounded-xl border-border/70 bg-black hover:bg-accent/50"
                         onClick={() => {
                             refetch()
+                            void refreshBrowserRuntime()
                             setHermesRefreshKey((k) => k + 1)
                         }}
                     >

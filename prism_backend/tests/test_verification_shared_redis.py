@@ -28,7 +28,9 @@ m=VerificationManager();m.prefix=sys.argv[1]
 assert m.submit_code(sys.argv[2], '864209')
 assert not m.submit_code(sys.argv[2], '864209')
 '''
-            subprocess.run([sys.executable, "-c", child, manager.prefix, event["id"]], check=True, capture_output=True)
+            result=subprocess.run([sys.executable, "-c", child, manager.prefix, event["id"]],
+                                  cwd=Path(__file__).resolve().parents[1],capture_output=True,text=True)
+            self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(asyncio.run(manager.wait_for_code(event["id"], timeout=2)), "864209")
             self.assertEqual(manager.get_pending_events(), [])
             self.assertFalse(manager.submit_code(event["id"], "864209"))

@@ -1,4 +1,295 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prism · 登录</title>
-<style nonce="__NONCE__">*{box-sizing:border-box}body{margin:0;background:#08090b;color:#eee;font:15px system-ui,sans-serif;min-height:100vh;display:grid;place-items:center}.panel{width:min(420px,92vw);padding:36px;border:1px solid #2b2b2b;border-radius:18px;background:#111216}h1{font-size:25px;margin:20px 0 10px}.muted{color:#a5a6ad;line-height:1.7}.badge{border:1px solid #2b2b2b;padding:5px 9px;border-radius:6px;font-size:12px}label{display:block;margin-top:28px}input,button{width:100%;padding:13px;margin-top:10px;border:1px solid #2b2b2b;border-radius:8px;font:inherit}input{background:#090a0c;color:#fff}button{background:#eee;color:#111;cursor:pointer;margin-top:18px}#error{color:#fca5a5;min-height:22px}small{display:block;margin-top:22px;color:#81838e;line-height:1.7}</style></head>
-<body><main class="panel"><span class="badge">__MODE__</span><h1>Prism</h1><p class="muted">受保护的工作台入口。<br>输入访问密码后继续。</p><form id="login"><label for="password">访问密码</label><input id="password" type="password" autocomplete="current-password" required maxlength="128" autofocus><button id="submit">进入工作台</button><p id="error" role="alert"></p></form><small>会话在两小时后过期。连续输错密码会暂时限制登录。</small></main>
-<script nonce="__NONCE__">document.getElementById('login').addEventListener('submit',async event=>{event.preventDefault();const button=document.getElementById('submit');button.disabled=true;try{const response=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('password').value})});const data=await response.json();if(!response.ok)throw Error(data.error||'登录失败');location.replace('/')}catch(error){document.getElementById('error').textContent=error.message}finally{button.disabled=false}})</script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Prism</title>
+  <style nonce="__NONCE__">
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: #000000; color: #ffffff; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar, .bottombar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 20px 28px;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      color: #666666;
+    }
+    .topbar { border-bottom: 1px solid #1a1a1a; }
+    .bottombar { border-top: 1px solid #1a1a1a; }
+    .wordmark {
+      color: #ffffff;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+    }
+    .stage {
+      flex: 1;
+      display: grid;
+      place-items: center;
+      padding: 40px 24px;
+    }
+    .panel {
+      width: min(360px, 100%);
+    }
+    h1 {
+      margin: 0;
+      font-size: 30px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+    }
+    .lead {
+      margin: 10px 0 32px;
+      font-size: 13px;
+      color: #777777;
+      line-height: 1.6;
+    }
+    .section-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      color: #777777;
+      margin: 0 0 8px;
+    }
+    .ws-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 24px;
+    }
+    .ws-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 12px;
+      border: 1px solid #222222;
+      border-radius: 4px;
+      background: #000000;
+      cursor: pointer;
+      transition: border-color 0.12s ease;
+    }
+    .ws-item:hover { border-color: #444444; }
+    .ws-item.is-selected { border-color: #ffffff; }
+    .ws-item input { position: absolute; opacity: 0; pointer-events: none; }
+    .ws-mark {
+      width: 8px;
+      height: 8px;
+      border: 1px solid #555555;
+      border-radius: 1px;
+      flex: none;
+    }
+    .ws-item.is-selected .ws-mark {
+      background: #ffffff;
+      border-color: #ffffff;
+    }
+    .ws-name {
+      font-size: 14px;
+      font-weight: 500;
+      color: #ffffff;
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ws-meta {
+      font-size: 11px;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      color: #666666;
+    }
+    .pwd-wrap {
+      position: relative;
+      margin-bottom: 16px;
+    }
+    .pwd-input {
+      width: 100%;
+      height: 44px;
+      padding: 0 56px 0 12px;
+      border: 1px solid #2b2b2b;
+      border-radius: 4px;
+      background: #000000;
+      color: #ffffff;
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.12s ease;
+    }
+    .pwd-input::placeholder { color: #4d4d4d; }
+    .pwd-input:focus { border-color: #ffffff; }
+    .pwd-toggle {
+      position: absolute;
+      right: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: 0;
+      background: transparent;
+      color: #777777;
+      font-size: 12px;
+      cursor: pointer;
+      padding: 4px 6px;
+    }
+    .pwd-toggle:hover { color: #ffffff; }
+    .submit-btn {
+      width: 100%;
+      height: 44px;
+      border: 1px solid #ffffff;
+      border-radius: 4px;
+      background: #ffffff;
+      color: #000000;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.12s ease;
+    }
+    .submit-btn:hover { opacity: 0.88; }
+    .submit-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .err {
+      min-height: 20px;
+      margin: 14px 0 0;
+      font-size: 12.5px;
+      color: #ffffff;
+      opacity: 0.85;
+    }
+    .err:empty { opacity: 0; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <span class="wordmark">PRISM</span>
+    <span>WORKSPACE</span>
+  </header>
+
+  <main class="stage">
+    <section class="panel">
+      <h1>进入工作区</h1>
+      <p class="lead">选择目标工作区并输入访问密码。</p>
+
+      <form id="loginForm">
+        <div class="section-label">
+          <span>工作区</span>
+          <span id="wsCount">—</span>
+        </div>
+        <div class="ws-list" id="wsList"></div>
+
+        <div class="section-label">
+          <span>访问密码</span>
+          <span>AUTH</span>
+        </div>
+        <div class="pwd-wrap">
+          <input id="password" class="pwd-input" type="password" autocomplete="current-password" placeholder="输入工作区密码" required maxlength="128" autofocus />
+          <button type="button" id="togglePwd" class="pwd-toggle">显示</button>
+        </div>
+
+        <button id="submitBtn" class="submit-btn" type="submit">进入工作区</button>
+        <p id="err" class="err" role="alert"></p>
+      </form>
+    </section>
+  </main>
+
+  <footer class="bottombar">
+    <span>__MODE__</span>
+    <span>ISOLATED SESSION</span>
+  </footer>
+
+  <script nonce="__NONCE__">
+    const wsListEl = document.getElementById('wsList');
+    const wsCountEl = document.getElementById('wsCount');
+    const errEl = document.getElementById('err');
+    const pwdEl = document.getElementById('password');
+    const submitBtn = document.getElementById('submitBtn');
+    let selectedWs = '';
+
+    document.getElementById('togglePwd').addEventListener('click', (e) => {
+      const showing = pwdEl.type === 'text';
+      pwdEl.type = showing ? 'password' : 'text';
+      e.target.textContent = showing ? '显示' : '隐藏';
+    });
+
+    function renderWorkspaces(list, activeId) {
+      wsListEl.replaceChildren();
+      wsCountEl.textContent = String(list.length);
+      if (!list.length) {
+        errEl.textContent = '暂无已开启的工作区，请联系管理员在 Admin 后台开启。';
+        submitBtn.disabled = true;
+        return;
+      }
+      selectedWs = list.some(w => w.id === activeId) ? activeId : list[0].id;
+      for (const ws of list) {
+        const label = document.createElement('label');
+        label.className = 'ws-item' + (ws.id === selectedWs ? ' is-selected' : '');
+        label.dataset.ws = ws.id;
+
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'workspace';
+        radio.value = ws.id;
+        radio.checked = ws.id === selectedWs;
+
+        const mark = document.createElement('span');
+        mark.className = 'ws-mark';
+
+        const name = document.createElement('span');
+        name.className = 'ws-name';
+        name.textContent = ws.name;
+
+        const meta = document.createElement('span');
+        meta.className = 'ws-meta';
+        meta.textContent = ws.hasPassword ? '独立密码' : ws.id;
+
+        label.append(radio, mark, name, meta);
+        label.addEventListener('click', () => {
+          selectedWs = ws.id;
+          wsListEl.querySelectorAll('.ws-item').forEach(el => {
+            el.classList.toggle('is-selected', el.dataset.ws === selectedWs);
+          });
+        });
+        wsListEl.append(label);
+      }
+    }
+
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/workspaces', { cache: 'no-store' });
+        const data = await res.json();
+        renderWorkspaces(data.workspaces || [], data.active || '');
+      } catch {
+        errEl.textContent = '无法连接工作区服务，请稍后重试。';
+      }
+    })();
+
+    document.getElementById('loginForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      errEl.textContent = '';
+      submitBtn.disabled = true;
+      submitBtn.textContent = '正在进入…';
+      try {
+        const response = await fetch('/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workspaceId: selectedWs, password: pwdEl.value }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw Error(data.error || '密码错误');
+        location.replace('/');
+      } catch (error) {
+        errEl.textContent = error.message;
+        submitBtn.disabled = false;
+        submitBtn.textContent = '进入工作区';
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320" viewBox="0 0 240 320" role="img" aria-label="视频占位图">
+  <rect width="240" height="320" fill="#0b0b0f"/>
+  <rect x="0.75" y="0.75" width="238.5" height="318.5" fill="none" stroke="#2a2a33" stroke-width="1.5"/>
+  <circle cx="120" cy="150" r="34" fill="none" stroke="#3f3f4a" stroke-width="2"/>
+  <path d="M110 132 L142 150 L110 168 Z" fill="#3f3f4a"/>
+  <text x="120" y="214" fill="#3f3f4a" font-family="system-ui, sans-serif" font-size="13" text-anchor="middle">暂无封面</text>
+</svg>

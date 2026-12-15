@@ -4,13 +4,49 @@
 """
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from contextlib import contextmanager
 from typing import Optional, Dict, Any
+
+import psutil
 from loguru import logger
 
 from fastapi_app.cache.redis_client import get_redis
+
+# 清理过期令牌、判断容量、写入令牌必须一步完成，否则多个 worker 会同时超发。
+_ACQUIRE_LUA = """
+redis.call('zremrangebyscore', KEYS[1], 0, ARGV[1])
+if redis.call('zcard', KEYS[1]) < tonumber(ARGV[2]) then
+    redis.call('zadd', KEYS[1], ARGV[3], ARGV[4])
+    redis.call('expire', KEYS[1], ARGV[5])
+    return 1
+end
+return 0
+"""
+
+def _celery_concurrency() -> int:
+    """与设置页写入 .env 的 PRISM_CELERY_CONCURRENCY 一致（ecosystem.config.js 用同一个值启动 Celery）。"""
+    raw = os.environ.get("PRISM_CELERY_CONCURRENCY")
+    if not raw:
+        try:
+            from pathlib import Path
+            from dotenv import dotenv_values
+            raw = (dotenv_values(Path(__file__).resolve().parents[3] / ".env") or {}).get("PRISM_CELERY_CONCURRENCY")
+        except Exception:
+            raw = None
+    try:
+        return max(1, int(str(raw).strip())) if raw else 8
+    except ValueError:
+        return 8
+
+
+def default_browser_capacity() -> int:
+    """本机能同时跑多少个发布浏览器：每个约占 1 个 CPU 核的一半到一核、2GB 内存。"""
+    cpu_slots = (os.cpu_count() or 2) // 2
+    memory_slots = int(psutil.virtual_memory().total / 2 ** 30 // 2)
+    return max(1, min(cpu_slots, memory_slots, _celery_concurrency()))
 
 
 class ConcurrencyController:
@@ -40,7 +76,7 @@ class ConcurrencyController:
     def _default_config(self) -> Dict[str, Any]:
         """默认配置"""
         return {
-            "global_max": 0,            # 全局并发无限制（0表示不限制）
+            "global_max": default_browser_capacity(),  # 按本机资源限制同时运行的浏览器（0表示不限制）
             "platform_max": {           # 平台级并发无限制（所有平台都设为0）
                 "douyin": 0,            # 抖音不限制
                 "xiaohongshu": 0,       # 小红书不限制
@@ -48,13 +84,13 @@ class ConcurrencyController:
                 "bilibili": 0,
                 "channels": 0
             },
-            "account_max": 0,           # 每个账号最大1个并发（防止同账号冲突）
+            "account_max": 0,           # 同账号互斥由 Account Runtime 锁负责，这里不重复限制
             "task_type_max": {          # 任务类型级并发无限制
                 "publish": 0,           # 发布任务不限制
                 "batch_publish": 0      # 批量发布任务不限制
             },
             "enabled": True,            # 是否启用并发控制
-            "timeout": 300              # 令牌超时时间（秒）
+            "timeout": 1800             # 令牌超时（秒）：要长于一次发布，否则运行中就被回收
         }
 
     def update_config(self, config: Dict[str, Any]) -> bool:
@@ -200,18 +236,13 @@ class ConcurrencyController:
         expire_time = now + timeout
 
         try:
-            # 清理过期的令牌
-            self.redis.zremrangebyscore(semaphore_key, 0, now)
-
-            # 尝试添加令牌
-            current_count = self.redis.zcard(semaphore_key)
-            if current_count < max_count:
-                self.redis.zadd(semaphore_key, {token: expire_time})
-                self.redis.expire(semaphore_key, timeout + 60)  # 额外60秒确保清理
-                logger.debug(f"[Concurrency] Acquired {key}: {current_count + 1}/{max_count}")
-                return True
-
-            return False
+            acquired = self.redis.eval(
+                _ACQUIRE_LUA, 1, semaphore_key,
+                now, max_count, expire_time, token, timeout + 60,
+            )
+            if acquired:
+                logger.debug(f"[Concurrency] Acquired {key} (max {max_count})")
+            return bool(acquired)
         except Exception as e:
             logger.error(f"[Concurrency] Acquire semaphore error: {e}")
             return False

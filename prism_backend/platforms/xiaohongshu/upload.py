@@ -14,6 +14,15 @@ from ..base import BasePlatform
 from ..path_utils import resolve_cookie_file, resolve_video_file
 
 
+def _declare_original(kwargs: Dict[str, Any]) -> bool:
+    settings = kwargs.get("platform_settings") or {}
+    if not isinstance(settings, dict):
+        return False
+    nested = settings.get("xiaohongshu") if isinstance(settings.get("xiaohongshu"), dict) else {}
+    value = settings.get("declare_original", nested.get("declare_original", settings.get("declareOriginal")))
+    return bool(value) if value is not None else False
+
+
 class XiaohongshuUpload(BasePlatform):
     def __init__(self):
         super().__init__(platform_code=1, platform_name="小红书")
@@ -73,16 +82,24 @@ class XiaohongshuUpload(BasePlatform):
                         f"小红书定时发布时间不能超过14天，当前距离: {int(time_diff / 86400)}天"
                     )
 
+        preview_only = bool(kwargs.get("preview_only", False))
         uploader = XiaoHongShuVideo(
             title=title,
             file_path=file_path,
             tags=tags or [],
-            publish_date=publish_value,
+            publish_date=0 if preview_only else publish_value,
             account_file=account_file,
             thumbnail_path=thumbnail_path,
+            desc=description or "",  # 之前描述在这里被丢掉，小红书正文为空
+            preview_only=preview_only,
+            # 原创默认不勾（与 CLI 工具一致）；预设/面板显式开启 declare_original 才勾
+            declare_original=_declare_original(kwargs),
         )
         await uploader.main()
 
+        if preview_only:
+            return uploader.preview_result or {"success": False, "preview_only": True, "published": False,
+                                               "message": "未拿到小红书预览回读结果"}
         return {"success": True, "message": "上传成功", "data": {"description": description}}
 
 

@@ -38,7 +38,6 @@ import sys
 import random
 import secrets
 import datetime
-import browser_cookie3
 import importlib_resources
 
 from pydantic import BaseModel
@@ -299,6 +298,11 @@ def get_cookie_from_browser(browser_choice: str, domain: str = "") -> dict:
 
     if not browser_choice or not domain:
         return ""
+
+    # 惰性导入：browser_cookie3 → shadowcopy → wmi → win32com 会在 import 时
+    # 执行 GetObject("winmgmts:") 初始化 COM，在 PM2 非交互环境下会崩（后端启动即失败）。
+    # 只有真正读浏览器 cookie 时才导入，避免 backend/celery/worker 启动被这条链拖垮。
+    import browser_cookie3
 
     BROWSER_FUNCTIONS = {
         "chrome": browser_cookie3.chrome,

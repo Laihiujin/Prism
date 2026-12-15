@@ -12,7 +12,7 @@ from fastapi_app.cache.redis_client import get_redis
 
 router = APIRouter(prefix="/dashboard", tags=["仪表盘"])
 
-DB_PATH = Path(settings.DATABASE_PATH)
+DB_PATH = Path(settings.DATABASE_PATH)  # 跟随当前工作区（settings.DATA_DIR）
 
 @router.get("/", summary="获取仪表盘数据")
 async def get_dashboard_root():

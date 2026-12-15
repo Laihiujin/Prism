@@ -32,8 +32,11 @@ class ConnectionPool:
 
     def _create_connection(self) -> sqlite3.Connection:
         """创建新的数据库连接"""
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30)
         conn.row_factory = sqlite3.Row  # 支持字典访问
+        # API 与 Celery 是不同进程：WAL 让读写互不阻塞（写入数据库文件后对所有连接生效）。
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     @contextmanager

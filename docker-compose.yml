@@ -1,0 +1,192 @@
+# Prism 云端栈。密钥只来自环境变量或仓库根目录的 .env（该文件不入库）。
+
+x-app: &app
+  image: ${PRISM_IMAGE:-prism:local}
+  restart: unless-stopped
+  # 所有 app 服务都带完整浏览器栈（playwright/patchright + 项目浏览器组件），
+  # 容器里以 root 运行：Chromium 降权后要创建 user namespace 才能开沙箱，
+  # 没有 seccomp=unconfined 就只能是 --no-sandbox（平台据此判定自动化）。
+  # 放在 anchor 里统一生效，不要逐个服务挂——漏一个就退化成 --no-sandbox。
+  security_opt:
+    - seccomp=unconfined
+  logging:
+    driver: local
+    options:
+      max-size: "20m"
+      max-file: "5"
+  env_file:
+    - path: .env
+      required: false
+  volumes:
+    - prism-runtime:/app/runtime-data
+  environment: &app-env
+    PRISM_APP_ROOT: /app
+    PRISM_ENV: production
+    PRISM_RUNTIME_DATA_DIR: /app/runtime-data
+    PRISM_DATA_DIR: /app/runtime-data/data
+    PLAYWRIGHT_HEADLESS: "true"
+    PLAYWRIGHT_AUTO_INSTALL: "0"
+    # auto = 由 launch_sandbox 按「真的能否 unshare userns」自动判定。
+    # 写死 off 会让所有 Chromium 退化成 --no-sandbox（平台据此判定自动化）。
+    PRISM_CHROMIUM_SANDBOX: "${PRISM_CHROMIUM_SANDBOX:-auto}"
+    PRISM_PM2_MANAGES_HERMES_UI: "1"
+    PRISM_HERMES_SOURCE: /opt/hermes-agent
+    PRISM_HERMES_WEBUI_SOURCE: /opt/hermes-webui
+    PRISM_HERMES_PYTHON: /opt/hermes-venv/bin/python
+    PRISM_HERMES_HOME: /app/runtime-data/hermes-home
+    HERMES_HOME: /app/runtime-data/hermes-home
+    HERMES_INSTALL_ROOT: /app/runtime-data/hermes-home
+    REDIS_URL: redis://redis:6379/0
+    CELERY_BROKER_URL: redis://redis:6379/0
+    CELERY_RESULT_BACKEND: redis://redis:6379/1
+    AUTOMATION_WORKER_URL: http://worker:7001
+    TZ: Asia/Shanghai
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "5"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    <<: *app
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["bash", "/app/deploy/docker/run-backend.sh"]
+    environment:
+      <<: *app-env
+      PRISM_BACKEND_HOST: 0.0.0.0
+      PRISM_BACKEND_PORT: "7000"
+      PRISM_BACKEND_URL: http://127.0.0.1:7000
+    # backend 也会开浏览器（抖音 sec_uid 解析、采集、CDP 附加）。
+    # 降权后要拿到 user namespace 就必须放开 seccomp，否则只能退回 --no-sandbox。
+    security_opt:
+      - seccomp=unconfined
+    ports:
+      - "7000:7000"
+    shm_size: "1gb"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/app/deploy/docker/http-ok.py", "http://127.0.0.1:7000/health"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 180s
+
+  worker:
+    <<: *app
+    command: ["bash", "/app/deploy/docker/run-worker.sh"]
+
+    # Chromium 的 user namespace 沙箱需要放开 seccomp；否则非 root 也拿不到沙箱，
+    # 驱动只能加 --no-sandbox，平台会据此判定自动化。
+    security_opt:
+      - seccomp=unconfined
+
+    environment:
+      <<: *app-env
+      AUTOMATION_WORKER_HOST: 0.0.0.0
+      AUTOMATION_WORKER_PORT: "7001"
+
+    shm_size: "1gb"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/app/deploy/docker/http-ok.py", "http://127.0.0.1:7001/health"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 180s
+
+  celery:
+    <<: *app
+    command: ["bash", "/app/deploy/docker/run-celery.sh"]
+    environment:
+      <<: *app-env
+      PRISM_CELERY_CONCURRENCY: ${PRISM_CELERY_CONCURRENCY:-2}
+    # 发布链路（uploader）在 celery 里开浏览器；同样要放开 seccomp 才能带沙箱。
+    security_opt:
+      - seccomp=unconfined
+    shm_size: "1gb"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,redis; redis.Redis.from_url(os.environ['CELERY_BROKER_URL'], socket_connect_timeout=3).ping()"]
+      interval: 20s
+      timeout: 15s
+      retries: 10
+      start_period: 180s
+
+  frontend:
+    <<: *app
+    command: ["bash", "/app/deploy/docker/run-frontend.sh"]
+    environment:
+      <<: *app-env
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      PRISM_INTERNAL_BACKEND_URL: http://backend:7000
+      PRISM_BACKEND_URL: http://backend:7000
+      # /cms 由 Next 同源反代到 cms 网关（不再对外暴露 8441）
+      PRISM_CMS_URL: http://cms:8441
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/app/deploy/docker/http-ok.py", "http://127.0.0.1:3000/"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 40s
+
+  hermes-dashboard:
+    <<: *app
+    command: ["bash", "/app/deploy/docker/run-hermes-dashboard.sh"]
+    environment:
+      <<: *app-env
+      PRISM_HERMES_DASHBOARD_PORT: "9119"
+    ports:
+      - "127.0.0.1:9119:9119"
+    healthcheck:
+      test: ["CMD", "python", "/app/deploy/docker/http-ok.py", "http://127.0.0.1:9119/"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 180s
+
+  hermes-webui:
+    <<: *app
+    command: ["bash", "/app/deploy/docker/run-hermes-webui.sh"]
+    environment:
+      <<: *app-env
+      HERMES_WEBUI_HOST: 0.0.0.0
+      HERMES_WEBUI_PORT: "9131"
+    ports:
+      - "127.0.0.1:9131:9131"
+    healthcheck:
+      test: ["CMD", "python", "/app/deploy/docker/http-ok.py", "http://127.0.0.1:9131/"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 120s
+
+volumes:
+  prism-runtime:
+  redis-data:

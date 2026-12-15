@@ -2,7 +2,8 @@
 快手上传模块 - 平台层统一入口
 
 说明：
-- 当前复用旧实现 `uploader/ks_uploader/main.py`
+- 与 CLI 路径对齐，使用 `uploader/ks_uploader/main_refactored.py`
+- 透传描述、封面和定时发布策略，不再丢弃这些参数
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 from ..base import BasePlatform
-from ..path_utils import resolve_cookie_file, resolve_video_file
+from ..path_utils import resolve_cookie_file, resolve_image_file, resolve_video_file
 
 
 class KuaishouUpload(BasePlatform):
@@ -29,12 +30,21 @@ class KuaishouUpload(BasePlatform):
         tags: list,
         publish_date: Optional[Any] = None,
         description: str = "",
+        thumbnail_path: str = "",
         **kwargs,
     ) -> Dict[str, Any]:
-        from uploader.ks_uploader.main import KSVideo
+        from uploader.ks_uploader.main_refactored import (
+            KUAISHOU_PUBLISH_STRATEGY_IMMEDIATE,
+            KUAISHOU_PUBLISH_STRATEGY_SCHEDULED,
+            KSVideo,
+        )
 
         account_file = resolve_cookie_file(account_file)
         file_path = resolve_video_file(file_path)
+
+        thumb = thumbnail_path or kwargs.get("thumbnail") or ""
+        if thumb:
+            thumb = resolve_image_file(thumb)
 
         publish_value: Any = 0
         if publish_date:
@@ -72,9 +82,21 @@ class KuaishouUpload(BasePlatform):
                         f"快手定时发布时间不能超过14天，当前距离: {int(time_diff / 86400)}天"
                     )
 
-        # 快手只有一个输入框，_fill_title_and_topics 会自动组合：标题 + \n + 标签
-        # 不需要在这里拼接 description
-        uploader = KSVideo(title, file_path, tags or [], publish_value, account_file)
+        scheduled = bool(publish_value and isinstance(publish_value, datetime))
+        uploader = KSVideo(
+            title,
+            file_path,
+            tags or [],
+            publish_value,
+            account_file,
+            thumbnail_path=thumb or None,
+            desc=description or "",
+            publish_strategy=(
+                KUAISHOU_PUBLISH_STRATEGY_SCHEDULED
+                if scheduled
+                else KUAISHOU_PUBLISH_STRATEGY_IMMEDIATE
+            ),
+        )
         await uploader.main()
 
         return {"success": True, "message": "上传成功"}

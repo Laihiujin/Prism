@@ -161,85 +161,107 @@ def _resolve_deps_with(python_exe: Path) -> list[str]:
     return [d for d in json.loads(result.stdout) if isinstance(d, str)]
 
 
+def _run_update_command(args: list[str], *, cwd: Path, env: dict, timeout: int = 1800) -> str:
+    result = subprocess.run(args, cwd=str(cwd), env=env, capture_output=True,
+        text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        check=False, **hidden_process_kwargs())
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout or "Hermes update failed")[-4000:])
+    return result.stdout
+
+
+def _build_dashboard(source: Path, env: dict) -> None:
+    """Build the matching web assets with project-private PM tools, never Desktop's Node."""
+    if not (source / "web" / "package.json").is_file():
+        return
+    from .hermes_config import get_hermes_dependency_store_path
+    store = get_hermes_dependency_store_path()
+    node_pattern = "node-*/node.exe" if sys.platform == "win32" else "node-*/bin/node"
+    nodes = sorted(store.glob(node_pattern))
+    npms = sorted(store.glob("npm-*/node_modules/npm/bin/npm-cli.js"))
+    if not nodes or not npms:
+        raise RuntimeError("Project-private Node/npm missing; run Prism Hermes pm repair before updating")
+    import os
+    build_env = {**env, "PATH": str(nodes[-1].parent) + os.pathsep + env.get("PATH", "")}
+    prefix = [str(nodes[-1]), str(npms[-1])]
+    _run_update_command(prefix + ["install", "--workspace", "web", "--no-audit", "--no-fund"],
+                        cwd=source, env=build_env)
+    _run_update_command(prefix + ["run", "build", "-w", "web"], cwd=source, env=build_env)
+    if not (source / "hermes_cli" / "web_dist" / "index.html").is_file():
+        raise RuntimeError("Hermes dashboard build did not produce index.html; live runtime unchanged")
+
+
 def apply_update() -> Dict[str, Any]:
-    """Run the full update so dependencies and source stay aligned.
+    """Stage an independent source/dependency generation; publish only after CLI validation.
 
-    Windows uses the existing PowerShell installer; macOS/Linux do the same job
-    with Python (git pull + pip reinstall into prismenv) so no PowerShell is
-    required.
+    Never reset/clean the live checkout or touch official Desktop's runtime. The
+    only lock is for concurrent updaters, never the async agent/business pool.
     """
+    import os
+    import uuid
+    from .hermes_config import get_hermes_dependency_store_path
     settings = get_update_settings()
-    state = _read_json(_state_path())
     branch = settings["branch"]
-    source = get_hermes_source_path()
-    python_exe = get_hermes_python_path()
-    stamp = get_hermes_runtime_stamp_path()
-
-    state.update({"updating": True, "last_error": None})
-    _write_json(_state_path(), state)
+    if branch.startswith("-") or ".." in branch:
+        raise ValueError("Invalid Hermes upstream branch")
+    home = get_hermes_home_path()
+    home.mkdir(parents=True, exist_ok=True)
+    lock = home / ".prism-update.lock"
     try:
-        if sys.platform == "win32":
-            shell = _powershell()
-            script = get_repo_root() / "scripts" / "hermes" / "setup-local-hermes.ps1"
-            if not shell or not script.exists():
-                raise RuntimeError("找不到 PowerShell 或 Hermes 安装脚本，无法执行完整更新。")
-            result = subprocess.run(
-                [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                 "-Branch", branch, "-Force"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=1800, check=False,
-                **hidden_process_kwargs(),
-            )
-            if result.returncode != 0:
-                raise RuntimeError((result.stderr or result.stdout or "Hermes 更新失败").strip()[-4000:])
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise RuntimeError("A Prism Hermes update is already active; live runtime unchanged")
+    state = _read_json(_state_path())
+    previous_source = get_hermes_source_path()
+    try:
+        os.write(fd, str(os.getpid()).encode())
+        state.update({"updating": True, "last_error": None})
+        _write_json(_state_path(), state)
+        versions = get_repo_root() / "runtime-data" / "components" / "hermes-agent" / "versions"
+        versions.mkdir(parents=True, exist_ok=True)
+        stage = versions / ("staging-" + uuid.uuid4().hex)
+        env = dict(os.environ)
+        env.update({"HERMES_HOME": str(home), "HERMES_RUNTIME_DIR": str(get_hermes_dependency_store_path()),
+            "HERMES_GATEWAY_LOCK_DIR": str(home / "gateway-locks"),
+            "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
+        env.pop("HERMES_INSTALL_ROOT", None)
+        _run_update_command(["git", "-c", "core.longpaths=true", "clone", "--depth", "1", "--branch", branch,
+            "https://github.com/NousResearch/hermes-agent.git", str(stage)], cwd=versions, env=env)
+        revision = _run_update_command(["git", "rev-parse", "HEAD"], cwd=stage, env=env).strip()
+        candidate = versions / revision
+        if candidate.exists():
+            # Keep previously validated source immutable and discard only our fresh staging tree.
+            if not stage.resolve().is_relative_to(versions.resolve()):
+                raise RuntimeError("Update staging path escaped managed versions")
+            shutil.rmtree(stage)
         else:
-            # 拉取/重置 Hermes 源码到目标分支
-            if not (source / ".git").exists():
-                _git("clone", "--depth", "1", "--branch", branch,
-                     "https://github.com/NousResearch/hermes-agent.git", str(source))
-            else:
-                _git("fetch", "--depth", "1", "origin", branch)
-                _git("reset", "--hard", f"origin/{branch}")
-                _git("clean", "-fd")
-
-            # 确保 prismenv 存在
-            if not python_exe.exists():
-                from .hermes_config import get_repo_root
-                base = sys.executable
-                subprocess.run([base, str(get_repo_root() / "scripts/packaging/provision/provision.py"),
-                                "--force", "--skip-inject"], check=True, timeout=1800, **hidden_process_kwargs())
-
-            # 升级 pip 基础组件
-            subprocess.run([str(python_exe), "-m", "pip", "install", "--upgrade",
-                            "pip", "wheel", "setuptools"],
-                           capture_output=True, text=True, timeout=300, check=True, **hidden_process_kwargs())
-            subprocess.run([str(python_exe), "-m", "pip", "uninstall", "-y",
-                            "openmanus", "browser-use", "langchain-openai"],
-                           capture_output=True, text=True, timeout=120, **hidden_process_kwargs())
-
-            # 安装 Hermes 依赖（base + web）
-            deps = _resolve_deps_with(python_exe)
-            subprocess.run([str(python_exe), "-m", "pip", "install", *deps],
-                           capture_output=True, text=True, timeout=1200, check=True, **hidden_process_kwargs())
-
-            # 打上就绪标记
-            version = subprocess.run([str(python_exe), "--version"], capture_output=True,
-                                     text=True, **hidden_process_kwargs()).stdout.strip()
-            stamp.parent.mkdir(parents=True, exist_ok=True)
-            stamp.write_text(f"{version}\n", encoding="utf-8")
+            stage.rename(candidate)
+        _run_update_command(["git", "config", "core.longpaths", "true"], cwd=candidate, env=env)
+        env["PYTHONPATH"] = str(candidate)
+        python = get_hermes_python_path()
+        _run_update_command([str(python), "-m", "hermes_cli.main", "pm", "repair"], cwd=candidate, env=env)
+        _run_update_command([str(python), "-m", "hermes_cli.main", "--help"], cwd=candidate, env=env, timeout=120)
+        _build_dashboard(candidate, env)
+        # This record is published last: a failed dependency install cannot select half-updated code.
+        data = Path(os.getenv("PRISM_RUNTIME_DATA_DIR") or get_repo_root() / "runtime-data")
+        manifest_path = data / "runtime-manifest.json"
+        manifest = _read_json(manifest_path)
+        environment = manifest.setdefault("environment", {})
+        environment.update({"PRISM_HERMES_SOURCE": str(candidate), "PRISM_HERMES_PYTHON": str(python),
+            "HERMES_RUNTIME_DIR": str(get_hermes_dependency_store_path()),
+            "HERMES_GATEWAY_LOCK_DIR": str(home / "gateway-locks")})
+        _write_json(manifest_path, manifest)
+        state.update({"updating": False, "update_available": False, "local_revision": revision,
+            "remote_revision": revision, "previous_source": str(previous_source),
+            "source_path": str(candidate), "last_updated_at": _now(), "last_error": None, "error": None,
+            "restart_required": True})
     except Exception as exc:
         state.update({"updating": False, "last_error": str(exc)})
         _write_json(_state_path(), state)
         raise
-
-    state.update({
-        "updating": False,
-        "update_available": False,
-        "local_revision": _revision("HEAD"),
-        "remote_revision": _revision("HEAD"),
-        "last_updated_at": _now(),
-        "last_error": None,
-    })
+    finally:
+        os.close(fd)
+        lock.unlink(missing_ok=True)
     _write_json(_state_path(), state)
     return get_update_status()
 
@@ -255,6 +277,7 @@ def get_update_status() -> Dict[str, Any]:
         "remote_revision": state.get("remote_revision"),
         "update_available": bool(state.get("update_available")),
         "updating": bool(state.get("updating")),
+        "restart_required": bool(state.get("restart_required")),
         "last_checked_at": state.get("last_checked_at"),
         "last_updated_at": state.get("last_updated_at"),
         "last_error": state.get("last_error") or state.get("error"),
@@ -297,12 +320,10 @@ class HermesUpdateScheduler:
                     try:
                         checked = await asyncio.to_thread(check_for_updates)
                         if checked["update_available"]:
-                            # Updating in-use Python/UI files is unsafe on Windows.
-                            from .hermes_agent import reset_hermes_agent, stop_hermes_dashboard
-
-                            await stop_hermes_dashboard()
-                            await reset_hermes_agent()
+                            # Stage immutable files off-loop; existing sessions keep their generation.
                             await asyncio.to_thread(apply_update)
+                            from .hermes_agent import reset_hermes_agent
+                            await reset_hermes_agent()
                     except Exception as exc:
                         logger.warning("Scheduled Hermes update failed: %s", exc)
             await asyncio.sleep(900)

@@ -2,16 +2,23 @@
 Automation Worker 客户端
 FastAPI 使用此客户端与 Automation Worker 通信
 """
+import os
+
 import httpx
 from typing import Dict, Any, Optional
 from loguru import logger
 
 
+def default_worker_url() -> str:
+    """Worker 基址。未设置时保持本机回环，容器通过 AUTOMATION_WORKER_URL 覆盖。"""
+    return os.environ.get("AUTOMATION_WORKER_URL", "http://127.0.0.1:7001").rstrip("/")
+
+
 class AutomationWorkerClient:
     """Automation Worker HTTP 客户端"""
 
-    def __init__(self, worker_url: str = "http://127.0.0.1:7001"):
-        self.worker_url = worker_url.rstrip("/")
+    def __init__(self, worker_url: str | None = None):
+        self.worker_url = (worker_url or default_worker_url()).rstrip("/")
         self.client = httpx.AsyncClient(timeout=30.0)
 
     async def generate_qrcode(
@@ -48,7 +55,9 @@ class AutomationWorkerClient:
 
             logger.info(f"[WorkerClient] Requesting QR: {platform} {account_id}")
 
-            response = await self.client.post(url, params=params)
+            # 二维码生成要冷启动浏览器 + 加载创作者中心，容器里实测 40~60s，
+            # 用默认 30s 会在 Worker 还没回包时抛 ReadTimeout（前端表现为"获取二维码失败"）。
+            response = await self.client.post(url, params=params, timeout=120.0)
             try:
                 data = response.json()
             except Exception:
@@ -162,6 +171,18 @@ class AutomationWorkerClient:
             return data.get("success", False)
         except Exception as e:
             logger.error(f"[WorkerClient] Close creator center failed: {e}")
+            return False
+
+    async def close_all_creator_centers(self) -> bool:
+        """关闭所有活跃的创作者中心会话（切换浏览器偏好后立即生效）。"""
+        try:
+            url = f"{self.worker_url}/creator/close-all"
+            response = await self.client.post(url)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("success", False)
+        except Exception as e:
+            logger.error(f"[WorkerClient] Close all creator centers failed: {e}")
             return False
 
     async def open_creator_center(

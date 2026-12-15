@@ -4,6 +4,10 @@ const path = require('node:path');
 const { run } = require('./ensure-runtime.cjs');
 function decision(state, proc, now = Date.now()) {
   if (proc.name === 'prism-recovery' || proc.pm2_env.status === 'stopped') return null;
+  // Source-watch reloads are deliberate lifecycle events, not dependency crashes.
+  // Treating their restart counter as failure disables the active watcher via
+  // pm2.stop() and silently breaks development hot reload after a few edits.
+  if (proc.pm2_env.status === 'online' && (proc.pm2_env.watch || proc.pm2_env.PRISM_RELOAD_MODE === 'pm2')) return null;
   const failures = (state.failures || []).filter(time => now - time < 3600000);
   const restarts = proc.pm2_env.restart_time || 0;
   if (proc.pm2_env.status !== 'errored' && restarts - (state.baseline || 0) < 3) return null;

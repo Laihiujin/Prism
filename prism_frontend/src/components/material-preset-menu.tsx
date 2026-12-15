@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { backendBaseUrl } from "@/lib/env"
+import { randomId } from "@/lib/random-id"
 
 export function MaterialPresetMenu({ materialId, onEdit }: { materialId: string; onEdit: (presetId: string) => void }) {
     const [presets, setPresets] = useState<Record<string, { name: string }>>({})
@@ -37,7 +38,7 @@ export function MaterialPresetMenu({ materialId, onEdit }: { materialId: string;
             <Button className="w-full bg-white text-black hover:bg-zinc-200" disabled={busy || !name.trim()} onClick={async () => {
                 setBusy(true)
                 try {
-                    const id = crypto.randomUUID()
+                    const id = randomId()
                     const response = await fetch(`${backendBaseUrl}/api/v1/files/${materialId}/presets/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name.trim(), platform: "all", data: {} }) })
                     const payload = await response.json()
                     if (!response.ok) throw new Error(payload.detail || "创建预设失败")

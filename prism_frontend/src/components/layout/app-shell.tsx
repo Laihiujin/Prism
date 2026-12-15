@@ -1,30 +1,23 @@
 'use client'
 
-import React, { useEffect, useState, Suspense } from "react"
+import React, { useState, Suspense } from "react"
 import { usePathname } from "next/navigation"
 import { HermesEmbeddedHost } from "@/components/hermes/hermes-embedded-host"
-import { HermesChatEmbeddedHost } from "@/components/hermes/hermes-chat-embedded-host"
 import { PersonaEmbeddedHost } from "@/components/persona/persona-embedded-host"
 import { SidebarNew } from "@/components/layout/sidebar-new"
 import { NavbarNew } from "@/components/layout/navbar-new"
 import { Sheet, SheetContent } from "@/components/ui/sheet"
 import { PublishOtpDialog } from "@/components/publish/publish-otp-dialog"
 import { BrowserPanel } from "@/components/layout/browser-panel"
+import { useSidebarCollapsed } from "@/hooks/use-sidebar-collapsed"
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const [collapsed, setCollapsed] = useState(false)
+  const { collapsed, setCollapsed: toggleSidebar } = useSidebarCollapsed()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const pathname = usePathname()
   const hermesActive = pathname === "/ai-agent"
   const personaActive = pathname === "/persona"
-  const hermesChatActive = pathname === "/hermes-chat"
-  const embeddedActive = hermesActive || hermesChatActive || personaActive
-
-  // Keep the primary navigation readable after route changes; users can still
-  // collapse it manually with the control at the bottom of the sidebar.
-  useEffect(() => {
-    setCollapsed(false)
-  }, [pathname])
+  const embeddedActive = hermesActive || personaActive
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-background text-foreground selection:bg-black selection:text-foreground md:min-h-screen md:w-full">
@@ -35,7 +28,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Desktop sidebar */}
       <div className="hidden sm:flex relative z-20">
-          <SidebarNew collapsed={collapsed} setCollapsed={setCollapsed} className="z-20" />
+          <SidebarNew collapsed={collapsed} setCollapsed={toggleSidebar} className="z-20" />
       </div>
 
       {/* Mobile sidebar (sheet) */}
@@ -64,7 +57,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           </Suspense>
           {hermesActive && <HermesEmbeddedHost active />}
-          {hermesChatActive && <HermesChatEmbeddedHost active />}
           {personaActive && <PersonaEmbeddedHost active />}
         </main>
       </div>

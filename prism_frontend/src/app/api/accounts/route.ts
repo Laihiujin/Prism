@@ -12,6 +12,8 @@ const platformMap: Record<number, PlatformKey> = {
   5: "bilibili",
   6: "tiktok",
   7: "youtube",
+  9: "twitter",
+  10: "weibo",
 }
 
 const statusMap: Record<string, "正常" | "异常" | "待激活" | "在线"> = {

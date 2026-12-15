@@ -12,26 +12,82 @@ const fs = require('fs');
 const { spawnSync } = require('child_process');
 
 const ROOT = __dirname;                       // 本文件所在目录 = 项目根
-const PRISMENV = process.env.PRISM_ENV_DIR || path.join(ROOT, 'prismenv');
+let runtimeManifest = {};
+try { runtimeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'runtime-data', 'runtime-manifest.json'), 'utf8')); }
+catch (_) { /* First-run provisioning publishes this manifest later. */ }
+const manifestEnv = runtimeManifest.environment || {};
+const PRISMENV = process.env.PRISM_ENV_DIR || runtimeManifest.envDir || path.join(ROOT, 'prismenv');
 const IS_WIN = process.platform === 'win32';
 const PY = IS_WIN
   ? path.join(PRISMENV, 'python.exe')
   : path.join(PRISMENV, 'bin', 'python');
 const NPM = IS_WIN ? 'npm.cmd' : 'npm';
-const COMPONENT_ENV_ROOT = process.env.PRISM_COMPONENT_ENV_DIR || path.join(ROOT, 'prism_components');
+const COMPONENT_ENV_ROOT = process.env.PRISM_COMPONENT_ENV_DIR || runtimeManifest.componentRoot || path.join(ROOT, 'prism_components');
 const BACKEND = path.join(ROOT, 'prism_backend');
+// Source checkouts hot-reload by default; packaged/production installs do not.
+// Only Python source globs are watched. Runtime/browser state must never restart services.
+const DEPLOY_ENV = (process.env.PRISM_ENV || process.env.NODE_ENV || '').toLowerCase();
+const DEV_RELOAD = !['production', 'prod'].includes(DEPLOY_ENV) &&
+  (process.env.PRISM_DEV_RELOAD === '1' ||
+   (process.env.PRISM_DEV_RELOAD !== '0' && fs.existsSync(path.join(ROOT, '.git'))));
+const sourceGlobs = dirs => dirs.map(dir => path.join(BACKEND, dir, '**', '*.py').replace(/\\/g, '/'));
+const sourceWatchOptions = { ignoreInitial: true, awaitWriteFinish: { stabilityThreshold: 400, pollInterval: 100 } };
+const sourceIgnores = ['**/__pycache__/**', '**/tests/**', '**/logs/**',
+  '**/browser_profiles/**', '**/cookiesFile/**', '**/fingerprints/**', '**/runtime-data/**', '**/node_modules/**'];
 const RUNTIME_DATA = process.env.PRISM_RUNTIME_DATA_DIR || path.join(ROOT, 'runtime-data');
-const BROWSERS = path.join(RUNTIME_DATA, 'components', 'browsers', 'patchright', 'versions', 'current');
-const HERMES_AGENT = process.env.PRISM_HERMES_SOURCE || path.join(ROOT, 'tools', 'hermes-agent');
-const HERMES_WEBUI = process.env.PRISM_HERMES_WEBUI_SOURCE || path.join(ROOT, 'tools', 'hermes-webui');
+const PROJECT_TEMP = path.join(RUNTIME_DATA, 'tmp');
+fs.mkdirSync(PROJECT_TEMP, { recursive: true });
+const tempEnv = { TEMP: PROJECT_TEMP, TMP: PROJECT_TEMP, TMPDIR: PROJECT_TEMP };
+let personaRuntime = {};
+try { personaRuntime = JSON.parse(fs.readFileSync(path.join(RUNTIME_DATA, 'persona', 'runtime.json'), 'utf8')); }
+catch (_) { /* Persona remains optional until its component is configured. */ }
+const personaKeys = ['PERSONA_ENABLED', 'PERSONA_API_URL', 'PERSONA_DEFAULT_ENGINE',
+  'PERSONA_INJECT_PROXY', 'PERSONA_LAUNCH_TIMEOUT', 'PRISM_BROWSER_BACKEND_DEFAULT', 'PLAYWRIGHT_BROWSERS_PATH'];
+const personaEnv = Object.fromEntries(personaKeys.filter(key =>
+  ['string', 'boolean', 'number'].includes(typeof personaRuntime[key])
+).map(key => [key, String(personaRuntime[key])]));
+const BROWSERS = personaEnv.PLAYWRIGHT_BROWSERS_PATH || path.join(RUNTIME_DATA, 'components', 'browsers', 'patchright', 'versions', 'current');
+const managedSource = manifestEnv.PRISM_HERMES_SOURCE;
+const managedPrefix = path.join(ROOT, 'runtime-data', 'components', 'hermes-agent', 'versions') + path.sep;
+const HERMES_AGENT = (typeof managedSource === 'string' && path.resolve(managedSource).startsWith(managedPrefix)
+  && fs.existsSync(path.join(managedSource, 'pyproject.toml')) ? managedSource : null)
+  || process.env.PRISM_HERMES_SOURCE || manifestEnv.PRISM_HERMES_SOURCE || path.join(ROOT, 'tools', 'hermes-agent');
+const HERMES_WEBUI = process.env.PRISM_HERMES_WEBUI_SOURCE || manifestEnv.PRISM_HERMES_WEBUI_SOURCE || path.join(ROOT, 'tools', 'hermes-webui');
 const HERMES_HOME = path.join(ROOT, 'tools', 'hermes-home', 'webui');
-const PERSONA_SOURCE = process.env.PRISM_PERSONA_SOURCE || path.join(ROOT, 'tools', 'persona-studio');
+// Hermes rendezvous is host-wide unless a private lock directory is supplied.
+// Keep Prism independent from the user's official Hermes Desktop gateway.
+const PRISM_HERMES_HOME = process.env.PRISM_HERMES_HOME || path.join(RUNTIME_DATA, 'hermes-home');
+const hermesEnv = {
+  ...tempEnv,
+  HERMES_HOME: PRISM_HERMES_HOME,
+  HERMES_RUNTIME_DIR: path.join(PRISM_HERMES_HOME, 'tools'),
+  // 必须指向独立的 Prism runtime 目录：空字符串会让 hermes 回退到桌面端
+  // AppData\Local\hermes（elevated 创建的 install state），非提升的 PM2 进程
+  // 读它的 .install.lock 会 PermissionError，hermes-dashboard 启动即崩。
+  HERMES_INSTALL_ROOT: PRISM_HERMES_HOME,
+  PRISM_HERMES_HOME,
+  HERMES_GATEWAY_LOCK_DIR: path.join(PRISM_HERMES_HOME, 'gateway-locks'),
+  PRISM_HERMES_SOURCE: HERMES_AGENT,
+};
+const DASHBOARD_TOKEN_FILE = path.join(RUNTIME_DATA, 'hermes-home', 'dashboard-session-token');
+const PERSONA_SOURCE = process.env.PRISM_PERSONA_SOURCE || manifestEnv.PRISM_PERSONA_SOURCE || path.join(ROOT, 'tools', 'persona-studio');
 const PERSONA_PROXY = path.join(PERSONA_SOURCE, 'proxies', 'mihomo');
 const DEEPSEEK_HARNESS = path.join(ROOT, 'tools', 'deepseek-harness');
 const DSH_CLI = path.join(DEEPSEEK_HARNESS, 'apps', 'cli', 'lib', 'bin.js');
 const runtime = JSON.parse(fs.readFileSync(path.join(ROOT, 'runtime-data', 'runtime.json'), 'utf8'));
+// Celery 线程数由设置页写入 .env（PRISM_CELERY_CONCURRENCY）；每次按该文件重建 prism-celery 时生效。
+function envFileValue(key) {
+  try {
+    const match = fs.readFileSync(path.join(ROOT, '.env'), 'utf8').match(new RegExp(`^${key}=(.*)$`, 'm'));
+    return match ? match[1].trim() : undefined;
+  } catch (_) { return undefined; }
+}
+const CELERY_CONCURRENCY = Math.max(1, parseInt(process.env.PRISM_CELERY_CONCURRENCY || envFileValue('PRISM_CELERY_CONCURRENCY') || '8', 10) || 8);
 const backendEnv = {
+  ...hermesEnv,
+  ...personaEnv,
   PRISM_PM2_MANAGES_HERMES_UI: '1',
+  PRISM_RELOAD_MODE: DEV_RELOAD ? 'pm2' : 'off',
   PATH: (IS_WIN
     ? [PRISMENV, path.join(PRISMENV, 'Library', 'bin'), path.join(PRISMENV, 'Scripts'), process.env.PATH || '']
     : [path.join(PRISMENV, 'bin'), process.env.PATH || '']).join(path.delimiter),
@@ -66,12 +122,12 @@ function pyCliIn(envDir, name) {
 function pyCli(name) { return pyCliIn(PRISMENV, name); }
 function pyCliArgs(name, extraArgs) {
   const c = pyCli(name);
-  return { script: c.script, args: c.preArgs.concat(extraArgs).join(' ') };
+  return { script: c.script, args: c.preArgs.concat(extraArgs) };
 }
 // 隔离组件：每个组件有自己的 prism_components/<component> 环境，入口在其 bin/ 下。
 function compPyCliArgs(component, name, extraArgs) {
   const c = pyCliIn(path.join(COMPONENT_ENV_ROOT, component), name);
-  return { script: c.script, args: c.preArgs.concat(extraArgs).join(' ') };
+  return { script: c.script, args: c.preArgs.concat(extraArgs) };
 }
 
 module.exports = {
@@ -95,12 +151,13 @@ module.exports = {
       script: PY,
       args: 'fastapi_app/run.py',
       autorestart: true,
-      // 后端会持续写入日志、数据库和运行时状态；交给 PM2 守护即可，不监听运行时文件。
-      watch: false,
+      watch: DEV_RELOAD ? sourceGlobs(['fastapi_app', 'app_new', 'douyin_tiktok_api', 'platforms', 'uploader', 'utils', 'myUtils', 'automation', 'ai_service', 'config', 'automation_worker']) : false,
+      watch_delay: 1000,
+      watch_options: sourceWatchOptions,
       ignore_watch: [
         'db', 'logs', 'data', 'storage', 'uploads', 'videoFile',
         'cookies', 'cookiesFile', 'browser_profiles', 'fingerprints',
-        '**/__pycache__', '**/*.pyc', '.git',
+        '**/__pycache__', '**/*.pyc', '.git', ...sourceIgnores,
       ],
       max_memory_restart: '2G',
       env: {
@@ -108,7 +165,7 @@ module.exports = {
         PYTHONUNBUFFERED: '1',
         PYTHONPATH: BACKEND,
         PLAYWRIGHT_BROWSERS_PATH: BROWSERS,
-        PRISM_BROWSER_BACKEND_DEFAULT: process.env.PRISM_BROWSER_BACKEND_DEFAULT || 'patchright',
+        PRISM_BROWSER_BACKEND_DEFAULT: process.env.PRISM_BROWSER_BACKEND_DEFAULT || personaEnv.PRISM_BROWSER_BACKEND_DEFAULT || 'patchright',
         PRISM_HERMES_DASHBOARD_PORT: '9119',
         PRISM_HERMES_WEBUI_PORT: '9131',
       },
@@ -122,7 +179,10 @@ module.exports = {
       script: PY,
       args: 'automation_worker/worker.py',
       autorestart: true,
-      watch: false,
+      watch: DEV_RELOAD ? sourceGlobs(['automation_worker', 'app_new', 'platforms', 'uploader', 'utils', 'myUtils', 'automation', 'config', 'fastapi_app/services', 'fastapi_app/core', 'fastapi_app/api/v1/auth']) : false,
+      watch_delay: 1000,
+      watch_options: sourceWatchOptions,
+      ignore_watch: sourceIgnores,
       max_memory_restart: '2G',
       env: {
         ...backendEnv,
@@ -140,8 +200,10 @@ module.exports = {
       name: 'prism-celery',
       cwd: './prism_backend',
       script: PY,
-      args: '-m celery -A fastapi_app.tasks.celery_app worker -l info -P threads --concurrency=8',
+      args: `-m celery -A fastapi_app.tasks.celery_app worker -l info -P threads --concurrency=${CELERY_CONCURRENCY}`,
       autorestart: true,
+      // 发布任务跑在这里。故意不 watch：保存源码不能杀掉正在执行的发布。
+      // main 前进后要按 docs/agent/runtime-reload.md 显式重建，且须 操作者 批准。
       watch: false,
       env: {
         ...backendEnv,
@@ -178,7 +240,9 @@ module.exports = {
       args: compPyCliArgs('persona', 'persona', ['--data-dir', 'tools/persona-studio/data', 'serve']).args,
       autorestart: true,
       watch: false,
-      env: { PLAYWRIGHT_BROWSERS_PATH: BROWSERS },
+      env: { ...tempEnv, ...personaEnv, PLAYWRIGHT_BROWSERS_PATH: BROWSERS,
+        PRISM_APP_ROOT: ROOT, PRISM_PERSONA_COMPAT: '1',
+        PYTHONPATH: path.join(ROOT, 'scripts/runtime/persona_site') + path.delimiter + (process.env.PYTHONPATH || '') },
       error_file: './logs/persona-error.log',
       out_file: './logs/persona-out.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z'
@@ -222,8 +286,11 @@ module.exports = {
       restart_delay: 2000,
       max_restarts: 20,
       env: {
+        ...hermesEnv,
         PYTHONUNBUFFERED: '1',
         PYTHONPATH: HERMES_AGENT,
+        // 仅供 Prism 内嵌 UI 的会话 token；桌面端使用独立身份握手，不复用网关。
+        ...(fs.existsSync(DASHBOARD_TOKEN_FILE) ? { HERMES_DASHBOARD_SESSION_TOKEN: 'file:' + DASHBOARD_TOKEN_FILE } : {}),
       },
       error_file: './logs/hermes-dashboard-error.log',
       out_file: './logs/hermes-dashboard-out.log',
@@ -239,6 +306,7 @@ module.exports = {
       watch: false,
       restart_delay: 2000,
       env: {
+        ...hermesEnv,
         PYTHONUNBUFFERED: '1',
         HERMES_WEBUI_HOST: '127.0.0.1',
         HERMES_WEBUI_PORT: '9131',
@@ -274,10 +342,6 @@ module.exports = {
       env: { ...process.env, PRISM_APP_ROOT: ROOT, PRISM_RUNTIME_DATA_DIR: RUNTIME_DATA,
         PRISM_RUNTIME_MODE: 'development', PRISM_BACKEND_URL: runtime.backend_url },
       error_file: './logs/cms-error.log', out_file: './logs/cms-out.log' },
-    { name: 'prism-cms-tunnel', script: process.execPath, args: [path.join(ROOT, 'scripts/runtime/cms-tunnel.cjs')],
-      env: { ...process.env, PRISM_APP_ROOT: ROOT, PRISM_RUNTIME_DATA_DIR: RUNTIME_DATA, PRISM_RUNTIME_MODE: 'development' },
-      max_restarts: 3, restart_delay: 10000, stop_exit_codes: [0, 78],
-      error_file: './logs/cms-tunnel-error.log', out_file: './logs/cms-tunnel-out.log' },
     { name: 'prism-recovery', script: process.execPath, args: [path.join(ROOT, 'scripts/runtime/pm2-recovery.cjs')],
       env: { ...process.env, PRISM_APP_ROOT: ROOT }, max_restarts: 2 }
   ].map(app => ({

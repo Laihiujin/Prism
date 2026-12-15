@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, status
-from typing import Optional
+from typing import List, Optional
 from fastapi_app.db.session import main_db_pool
 from fastapi_app.schemas.file import (
     FileResponse, FileListResponse, FileStatsResponse, FileUpdate, FileRenameRequest,
@@ -62,13 +62,41 @@ async def list_files(
     status: Optional[str] = None,
     group: Optional[str] = None,
     keyword: Optional[str] = None,
+    kind: Optional[str] = None,
     skip: int = 0,
     limit: int = 0,
     db=Depends(get_db),
     service: FileService = Depends(get_file_service)
 ):
     """获取文件列表"""
-    return await service.list_files(db, status=status, group=group, keyword=keyword, skip=skip, limit=limit)
+    return await service.list_files(db, status=status, group=group, keyword=keyword, kind=kind, skip=skip, limit=limit)
+
+
+class BulkGroupUpdate(BaseModel):
+    ids: List[int]
+    group: Optional[str] = None
+
+
+@router.post("/bulk-group", response_model=Response, summary="批量变更分组")
+async def bulk_update_group(
+    payload: BulkGroupUpdate,
+    db=Depends(get_db),
+    service: FileService = Depends(get_file_service)
+):
+    """把多个素材一次性移到同一分组；group 传空表示移出分组。"""
+    group = (payload.group or "").strip() or None
+    updated = 0
+    for file_id in payload.ids:
+        try:
+            if await service.update_file(db, file_id, FileUpdate(group_name=group)):
+                updated += 1
+        except Exception as e:
+            logger.warning(f"批量分组失败 id={file_id}: {e}")
+    return Response(
+        success=True,
+        message=f"已更新 {updated} 个素材的分组",
+        data={"updated": updated, "group": group or ""},
+    )
 
 
 COVER_LIBRARY_LOCK = asyncio.Lock()
@@ -300,6 +328,149 @@ async def select_material_cover(file_id: int, request: SelectMaterialCover, db=D
         library["selected"][f"{item['platform']}:{item['orientation']}"] = item["id"]
         _write_cover_library(service, file_id, library)
     return {"data": library}
+
+
+class AttachMaterialCover(BaseModel):
+    cover_file_id: int
+
+
+def _is_bindable_cover_source(service, record) -> bool:
+    """源素材能不能挂成封面：只认图片文件（jpg/jpeg/png/webp/bmp/gif），视频与其他类型一律不行。
+
+    用途上封面素材（kind=cover）和普通图片素材（kind=image 或未标）都允许，
+    这样用户既能从「封面素材」分栏挑，也能从「图片素材」分栏挑。
+    """
+    kind = str(getattr(record, "kind", "") or "").strip().lower()
+    if kind in ("video", "other"):
+        return False
+    suffix = Path(str(getattr(record, "filename", "") or "")).suffix.lower()
+    return suffix in service._IMAGE_SUFFIXES
+
+
+@router.post("/{file_id}/covers/attach-material")
+async def attach_material_cover(
+    file_id: int,
+    request: AttachMaterialCover,
+    db=Depends(get_db),
+    service: FileService = Depends(get_file_service)
+):
+    """把一张图片素材（封面素材或普通图片素材）挂到某个视频上，作为它的主封面。
+
+    素材是独立文件（kind=cover / image），和视频的封面库不在同一个目录，所以复制一份
+    进 covers 目录、登记到该视频的封面库，再写 file_records.cover_image，这样封面
+    单元格、发布链路和封面库看到的是同一张图。复制语义：源素材以后删掉也不影响已绑定的封面。
+    """
+    import io
+    from PIL import Image
+
+    if not await service.get_file(db, file_id):
+        raise HTTPException(status_code=404, detail="目标素材不存在")
+    source = await service.get_file(db, request.cover_file_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="封面素材不存在")
+    if not _is_bindable_cover_source(service, source):
+        raise HTTPException(status_code=400, detail="请选择一个图片素材")
+
+    source_path = service._resolve_video_path(getattr(source, "file_path", None))
+    if not source_path or not Path(source_path).is_file():
+        raise HTTPException(status_code=404, detail="封面文件已不在磁盘上")
+
+    try:
+        with Image.open(source_path) as picture:
+            width, height = picture.size
+            buffer = io.BytesIO()
+            picture.convert("RGB").save(buffer, format="PNG")
+    except Exception:
+        raise HTTPException(status_code=400, detail="封面图片无法读取")
+
+    cover_id = uuid.uuid4().hex
+    name = f"material_{file_id}_{cover_id}.png"
+    orientation = "landscape" if width > height else "portrait"
+    relative = service._cover_rel_path(name)
+
+    async with COVER_LIBRARY_LOCK:
+        library = _read_cover_library(service, file_id)
+        service.covers_dir.mkdir(parents=True, exist_ok=True)
+        (service.covers_dir / name).write_bytes(buffer.getvalue())
+        library["items"].append({
+            "id": cover_id,
+            "path": relative,
+            "platform": "all",
+            "orientation": orientation,
+            "width": width,
+            "height": height,
+            "source": "material",
+            "material_id": str(source.id),
+        })
+        library["selected"][f"all:{orientation}"] = cover_id
+        _write_cover_library(service, file_id, library)
+
+    await service.update_file(db, file_id, FileUpdate(cover_image=relative))
+    return {"data": library, "cover_image": relative}
+
+
+@router.get("/{file_id}/covers/available-materials")
+async def list_available_cover_materials(
+    file_id: int,
+    source: str = "all",
+    db=Depends(get_db),
+    service: FileService = Depends(get_file_service)
+):
+    """只读：列出素材库里所有能挂到这个素材上的图片素材，供前端挑图 / Agent 发现。
+
+    - source=cover：只看「封面素材」分栏（kind=cover）
+    - source=image：只看「图片素材」分栏（图片但 kind 不是 cover）
+    - source=all（默认）：两者都返回，返回里带 kind 方便前端分组
+
+    只返回扩展名是图片的记录（kind 与扩展名双重过滤，避免混进视频或非法文件），
+    不写任何数据；挂载动作仍然走 POST /{file_id}/covers/attach-material。
+    """
+    from PIL import Image
+
+    if source not in ("cover", "image", "all"):
+        raise HTTPException(status_code=400, detail="source 只支持 cover / image / all")
+    if not await service.get_file(db, file_id):
+        raise HTTPException(status_code=404, detail="目标素材不存在")
+
+    listing = await service.list_files(db, limit=0)
+    items = []
+    for record in listing.items:
+        filename = str(getattr(record, "filename", "") or "")
+        suffix = Path(filename).suffix.lower()
+        # 扩展名先兜一次，防止误标成 cover/image 的非图片混进候选
+        if suffix not in service._IMAGE_SUFFIXES:
+            continue
+        record_kind = str(getattr(record, "kind", "") or "").strip().lower()
+        if record_kind == "cover":
+            group = "cover"
+        elif record_kind in ("", "image"):
+            group = "image"
+        else:
+            continue
+        if source != "all" and group != source:
+            continue
+
+        width = getattr(record, "video_width", None)
+        height = getattr(record, "video_height", None)
+        if not width or not height:
+            resolved = service._resolve_video_path(getattr(record, "file_path", None))
+            if resolved and Path(resolved).is_file():
+                try:
+                    with Image.open(resolved) as picture:
+                        width, height = picture.size
+                except Exception:
+                    # 图片读不出来就保留数据库里的宽高，不阻断列表
+                    pass
+        items.append({
+            "id": record.id,
+            "filename": filename,
+            "filesize": getattr(record, "filesize", None),
+            "width": width,
+            "height": height,
+            "kind": group,
+            "cover_image": getattr(record, "cover_image", None),
+        })
+    return {"data": {"items": items, "total": len(items), "file_id": file_id, "source": source}}
 
 
 @router.get(
@@ -611,6 +782,7 @@ async def upload_and_save(
     filename: Optional[str] = Form(None, description="自定义文件名（仅用于显示，不改磁盘文件名）"),
     note: Optional[str] = Form(None, description="备注信息"),
     group: Optional[str] = Form(None, description="分组名称"),
+    kind: Optional[str] = Form(None, description="素材用途：image（图文图片）/ cover（视频封面）"),
     db=Depends(get_db),
     service: FileService = Depends(get_file_service)
 ):
@@ -645,7 +817,11 @@ async def upload_and_save(
         # Generate unique filename
         ext = Path(file.filename).suffix
         unique_filename = f"{uuid.uuid4()}{ext}"
-        file_path = Path(settings.VIDEO_FILES_DIR) / unique_filename
+        # 按素材用途写入对应子目录（图片/封面/视频）；根目录可在系统设置里更换
+        from fastapi_app.services import storage_locations
+
+        target_dir = storage_locations.ensure_directories()[storage_locations.slot_for_kind(kind)]
+        file_path = target_dir / unique_filename
 
         # Save file
         with open(file_path, "wb") as f:
@@ -658,7 +834,8 @@ async def upload_and_save(
             file_path=unique_filename,  # 只存储文件名，如 "abc123.mp4"
             filesize_mb=filesize_mb,
             note=note,
-            group_name=group
+            group_name=group,
+            kind=kind
         )
 
         # 🆕 自动生成首帧预览图（异步，不阻塞响应）

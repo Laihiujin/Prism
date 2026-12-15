@@ -25,6 +25,9 @@ class Data(BaseData):
     up_selection_reply: bool = False
     up_close_reply: bool = False
     up_close_danmu: bool = False
+    # 新版投稿字段：创作声明（archive/pre 的 mark_list，1=含AI生成内容）与新版分区（1012=科技数码）。
+    creation_statement_id: int = 0
+    human_type2: int = 0
 
 
 # Archive options accepted from platform settings, mapped to Data fields.
@@ -36,6 +39,8 @@ STUDIO_FLAG_FIELDS = {
     "up_selection_reply": bool,
     "up_close_reply": bool,
     "up_close_danmu": bool,
+    "creation_statement_id": int,
+    "human_type2": int,
 }
 
 
@@ -91,6 +96,7 @@ class BiliBili(BaseBiliBili):
 
 from utils.log import bilibili_logger
 from .cookie_refresher import refresh_bilibili_cookies, to_biliup_cookie_format
+from .title_rules import validate_bilibili_title
 
 
 def extract_keys_from_json(data):
@@ -192,7 +198,8 @@ class BilibiliUploader(object):
 
     def _init_data(self):
         self.data = Data()
-        self.data.title = self.title[:80]
+        # 标题缺失/非字符串/空白/多行/超仓库 80 码点规则时报错；有效标题原样写入，不截断。
+        self.data.title = validate_bilibili_title(self.title)
         # 稿件级字段：版权 / 来源 / 封面 / 简介富文本 / 粉丝动态
         # 只设置本文件 Data 声明过、submit 会随 asdict 提交的字段。
         extra = self.extra or {}

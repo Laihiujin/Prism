@@ -1,7 +1,7 @@
 ---
 name: prism-publish-youtube
 description: "Prism YouTube发布：登录、校验、视频发布（及无图文）与 CLI/API/MCP 工具契约。"
-version: 1.0.0
+version: 1.1.0
 author: Prism
 license: MIT
 platforms: [linux, macos, windows]
@@ -13,6 +13,8 @@ prerequisites:
   commands: [prism]
 ---
 # Prism YouTube发布
+
+> **强制前置：** 执行预览、存草稿或发布前必须先读 `prism-publish-workflow`；本 skill 只补充本平台字段，不得放宽统一硬门。
 
 在 YouTube 上发布内容。能力已注册为独立工具，三层自动暴露：**MCP tool**、
 **API**（`POST /api/v1/tool-catalog/<name>`）、**CLI**（`prism tool invoke <name>` / `prism youtube ...`）。
@@ -28,14 +30,13 @@ prerequisites:
 
 ## 视频发布参数（`publish_video_to_youtube`）
 
-通用：`account_file`（账号 cookie json 路径）、`file_path`（本地视频）、`title`（标题）、
-`description`（描述）、`tags`（话题数组）、`schedule`（`YYYY-MM-DD HH:MM`，留空立即发布）、
-`thumbnail`（封面）、`headless`（无头/有头）。
+通用：`account_file`、`file_path`、`title`、`description`、`tags`、`thumbnail`、`headless`、`file_id` / `content_labels`。
 
-YouTube 专属：
+`description`、`thumbnail`、`playlist`、`visibility`（`public` / `unlisted` / `private`）会传给上传器。
 
-| `playlist` | 播放列表 |
-| `visibility` | public/unlisted/private |
+`schedule` 非空会直接报错，不会把定时稿当成立即发布。本工具还不能提交 YouTube 定时。
+
+不认识的参数名直接报错。素材标为 `ai_generated` 时拒绝发布；查素材标记失败会直接报错。`success` 且 `platform_readback=not_performed` 不是平台回读。
 
 ## 登录（`login_to_youtube`）
 
@@ -46,7 +47,8 @@ OAuth/浏览器登录；有头，二维码展示给用户。
 - 图文/笔记不支持。
 - 一次输入完整 `#关键词` 再按空格确认/分隔，避免重复 `##`、换行或把多个话题粘成 `#话题1#话题2`。
 - 账号 cookie 文件按 `runtime_home()/cookiesFile/youtube_<account>.json`。
-- 其它通用后端/API 见 `docs/hermes-skills/prism-project-layout/SKILL.md` 与 `POST /api/v1/publish/batch`。
+- 不要用暂停中的 `use_preset_to_publish` / `publish_batch_videos` / `create_publish_preset` / 通用 `publish_video` 发定稿。
+- 其它通用后端/API 见 `docs/hermes-skills/prism-project-layout/SKILL.md`。
 
 ## 安全基线
 

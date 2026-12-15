@@ -124,95 +124,74 @@ class PlatformMetadataAdapter:
         description: Optional[str] = None,
         tags: Optional[List[str]] = None
     ) -> Dict[str, Any]:
+        """按平台校验元数据长度，但不改写定稿。
+
+        始终返回 title / description / tags 三个字段。
+        标题（以及已配置上限的描述、标签数量）超出平台上限时抛出 ValueError，绝不静默截断。
+        描述保持传入的定稿原文，不再把标签拼进去。
         """
-        格式化元数据为平台特定格式
-
-        Args:
-            platform_code: 平台代码
-            title: 标题
-            description: 描述
-            tags: 标签列表
-
-        Returns:
-            格式化后的元数据字典
-        """
-        config = PLATFORM_CONFIGS.get(platform_code)
-        if not config:
-            # 未知平台，返回原始数据
-            return {
-                "title": title or "",
-                "description": description or "",
-                "tags": tags or []
-            }
-
         title = title or ""
         description = description or ""
-        tags = tags or []
+        tags = list(tags or [])
 
-        if config.layout == PlatformLayout.SEPARATE:
-            # B站：分离的标题、描述、标签
+        config = PLATFORM_CONFIGS.get(platform_code)
+        if not config:
             return {
-                "title": PlatformMetadataAdapter._truncate(title, config.title_max_length),
+                "title": title,
                 "description": description,
-                "tags": tags[:config.tags_max_count] if config.tags_max_count else tags
+                "tags": tags,
             }
 
-        elif config.layout == PlatformLayout.TITLE_DESCRIPTION:
-            # 抖音：话题在 UI 中单独输入，避免把 tags 拼进 description 造成重复
-            if platform_code == 3:
-                return {
-                    "title": PlatformMetadataAdapter._truncate(title, config.title_max_length),
-                    "description": description.strip(),
-                }
-
-            # 小红书：标题 + 描述（描述中包含话题）
-            desc_with_tags = PlatformMetadataAdapter._merge_description_and_tags(description, tags)
-            return {
-                "title": PlatformMetadataAdapter._truncate(title, config.title_max_length),
-                "description": desc_with_tags,
-            }
-
-        elif config.layout == PlatformLayout.COMBINED:
-            # 快手：全部合并到一个字段
-            combined = PlatformMetadataAdapter._combine_all(title, description, tags)
-            return {
-                "description": combined  # 使用description字段传递合并内容
-            }
-
-        elif config.layout == PlatformLayout.TITLE_COMBINED:
-            # 视频号：描述+标签合并（无独立标题）
-            desc_with_tags = PlatformMetadataAdapter._merge_description_and_tags(
-                description, tags
+        PlatformMetadataAdapter._reject_over_limit(
+            title, config.title_max_length, "标题", config.name
+        )
+        PlatformMetadataAdapter._reject_over_limit(
+            description, config.description_max_length, "描述", config.name
+        )
+        if config.tags_max_count and len(tags) > config.tags_max_count:
+            raise ValueError(
+                f"{config.name}标签 {len(tags)} 个，超过上限 {config.tags_max_count} 个，不会自动截断：{tags}"
             )
-            return {
-                "description": desc_with_tags
-            }
 
-        # 默认返回原始数据
         return {
             "title": title,
             "description": description,
-            "tags": tags
+            "tags": tags,
         }
 
     @staticmethod
+    def _reject_over_limit(
+        text: str, max_length: Optional[int], field: str, platform_name: str
+    ) -> None:
+        if max_length and len(text) > max_length:
+            raise ValueError(
+                f"{platform_name}{field}共 {len(text)} 字，超过上限 {max_length} 字，不会自动截断。"
+            )
+
+    @staticmethod
     def _merge_description_and_tags(description: str, tags: List[str]) -> str:
-        """合并描述和标签"""
+        """合并描述和标签（format() 不再调用；保留给仍显式拼接的调用方）。已有 #标签 不会重复追加。"""
         result = description.strip()
 
         if tags:
-            # 添加 # 符号
-            hashtags_text = ' '.join([
-                tag if tag.startswith('#') else f'#{tag}'
-                for tag in tags
-            ])
+            # 逐个检查：描述里已经出现的 #标签 不再追加（以前只比较整串，换行写的标签会被重复追加）
+            import re as _re
+            missing = []
+            for tag in tags:
+                t = str(tag or '').strip().lstrip('#').strip()
+                if not t or ('#' + t) in missing:
+                    continue
+                if _re.search('#' + _re.escape(t) + r'(?=$|[\s#,，、。!！?？])', result):
+                    continue
+                missing.append('#' + t)
+            hashtags_text = ' '.join(missing)
 
-            if not result:
+            if not hashtags_text:
+                pass
+            elif not result:
                 result = hashtags_text
             else:
-                # 检查是否已包含这些标签
-                if hashtags_text not in result:
-                    result = f"{result}\n\n{hashtags_text}"
+                result = f"{result}\n\n{hashtags_text}"
 
         return result
 

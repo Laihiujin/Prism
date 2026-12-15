@@ -20,6 +20,7 @@ export type PlatformAlias =
     | "twitter"
     | "x"
     | "xitter"
+    | "weibo"
 
 /** 平台 code/别名 → 前端 PlatformKey 兼容 key（channels 别名=tencent，保持与注册表一致） */
 export function channelToPlatformKey(alias: string): string {
@@ -38,6 +39,8 @@ export function channelToPlatformKey(alias: string): string {
         twitter: "twitter",
         x: "twitter",
         xitter: "twitter",
+        weibo: "weibo",
+        wb: "weibo",
     }
     return map[alias] || alias
 }
@@ -98,6 +101,8 @@ export function useVisiblePlatforms() {
                           baijiahao: 8,
                           twitter: 9,
                           x: 9,
+                          weibo: 10,
+                          wb: 10,
                       }[keyOrCode]
             if (code === undefined) return true
             return !hiddenCodes.has(code)

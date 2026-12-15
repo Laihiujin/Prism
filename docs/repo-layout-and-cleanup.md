@@ -22,6 +22,22 @@ Prefer the repo-root wrappers for common local lifecycle commands:
 - `start.bat`
 - `stop.bat`
 
+Windows Explorer uses a simplified local view: the visible root contains
+`desktop-electron/`, `docs/`, `prism_backend/`, `prism_frontend/`, `scripts/`,
+the Windows launchers, README and license files. Required engineering files,
+dependencies and runtime data remain at their original paths with the Windows
+Hidden attribute. This is a local display setting, not a Git change.
+
+Run `scripts/maintenance/show-engineering-files.cmd` to show those entries,
+or enable hidden items in Explorer. Run `scripts/maintenance/simplify-root.cmd`
+to restore the simplified view. Neither command recurses or deletes data.
+
+The former root `deploy.cmd`, `deploy.ps1` and `deploy.sh` compatibility
+launchers now live under `scripts/compat/`, with paths adjusted for that location.
+The unused former root Electron `index.js` is retained as
+`scripts/legacy/root-electron-main.js`; the active desktop entry remains
+`desktop-electron/src/main/index.js`.
+
 The old top-level `Test/` and `CleanTool/` folders have been folded into `scripts/`. Historical launchers are kept under `scripts/legacy/` instead of the repo root.
 
 ## Safe cleanup targets

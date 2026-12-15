@@ -70,7 +70,10 @@ def parse_account_ref(account_file: Optional[str]) -> Tuple[Optional[str], Optio
 
 
 def compose_text(title: Optional[str], description: Optional[str], tags: Optional[List[str]]) -> str:
-    """标题 + 描述 + 话题(#tag) 组合成推特正文，超 280 字截断。"""
+    """标题 + 描述 + 话题(#tag) 组合成推特正文。超过 280 个 Unicode 字符直接报错，不截断。
+
+    这里按 Python 字符数计数。推特自身的加权字数（链接、CJK）未经平台实测，不在这里换算。
+    """
     parts: List[str] = []
     for part in (title, description):
         text = str(part or "").strip()
@@ -84,7 +87,12 @@ def compose_text(title: Optional[str], description: Optional[str], tags: Optiona
     text = "\n\n".join(parts)
     if hashtags:
         text = (text + "\n\n" + " ".join(hashtags)).strip()
-    return text[:280]
+    if len(text) > 280:
+        raise ValueError(
+            f"推特正文 {len(text)} 字，超过 280，已拒绝，不会截断。"
+            "请缩短定稿后重试；推特加权字数规则未经平台实测。"
+        )
+    return text
 
 
 def media_params(file_path: str) -> Tuple[str, str]:

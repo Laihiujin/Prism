@@ -1,6 +1,8 @@
 """
 创作者中心相关API路由 - 登录状态检测
 """
+import os
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from typing import Optional, List
@@ -28,7 +30,8 @@ async def check_login_status(request: LoginStatusCheckRequest):
         # 调用 Automation Worker API
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
-                "http://127.0.0.1:7001/creator/check-login-status",
+                os.environ.get("AUTOMATION_WORKER_URL", "http://127.0.0.1:7001").rstrip("/")
+                + "/creator/check-login-status",
                 json=request.dict()
             )
 
@@ -53,6 +56,8 @@ async def check_login_status(request: LoginStatusCheckRequest):
             status_code=503,
             detail="无法连接到 Automation Worker,请确保 Worker 服务正在运行"
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[CreatorAPI] 登录状态检查失败: {e}")
         raise HTTPException(status_code=500, detail=f"检查失败: {str(e)}")

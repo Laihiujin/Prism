@@ -20,6 +20,7 @@ interface CatalogParam {
     type?: string
     description?: string
     default?: any
+    enum?: string[]
     items?: { type?: string }
 }
 
@@ -44,6 +45,15 @@ function ParamField({ name, spec, value, onChange }: ParamFieldProps) {
         "w-full rounded-lg border border-border/70 bg-black/40 px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-accent"
     const type = spec.type || "string"
     const label = `${name}${spec.description ? ` — ${spec.description}` : ""}`
+    if (spec.enum?.length) {
+        return <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+            <span>{label}</span>
+            <select className={base} value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
+                <option value="">请选择</option>
+                {spec.enum.map((option) => <option key={option} value={option}>{option}</option>)}
+            </select>
+        </label>
+    }
     if (type === "boolean") {
         return (
             <label className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -72,18 +82,18 @@ function ParamField({ name, spec, value, onChange }: ParamFieldProps) {
             </label>
         )
     }
-    if (type === "array") {
+    if (type === "array" || type === "object") {
         return (
             <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                <span>{label}（JSON 数组）</span>
+                <span>{label}（JSON {type === "array" ? "数组" : "对象"}）</span>
                 <textarea
                     rows={2}
-                    placeholder='["标签1","标签2"]'
-                    value={Array.isArray(value) ? JSON.stringify(value) : (value ?? "")}
+                    placeholder={type === "array" ? '["标签1","标签2"]' : '{"key":"value"}'}
+                    value={typeof value === "object" && value !== null ? JSON.stringify(value) : (value ?? "")}
                     onChange={(e) => {
                         const raw = e.target.value
                         try {
-                            onChange(raw ? JSON.parse(raw) : [])
+                            onChange(raw ? JSON.parse(raw) : undefined)
                         } catch {
                             onChange(raw)
                         }
@@ -109,23 +119,39 @@ function ParamField({ name, spec, value, onChange }: ParamFieldProps) {
 function CatalogToolCard({ tool }: { tool: CatalogTool }) {
     const { toast } = useToast()
     const [open, setOpen] = useState(false)
-    const [values, setValues] = useState<Record<string, any>>({})
+    const [values, setValues] = useState<Record<string, any>>(() => Object.fromEntries(
+        Object.entries(tool.parameters?.properties || {}).filter(([, p]) => p.default !== undefined)
+            .map(([key, p]) => [key, p.default])
+    ))
     const [result, setResult] = useState<string | null>(null)
 
     const props = tool.parameters?.properties || {}
     const required = new Set(tool.parameters?.required || [])
     const fieldKeys = Object.keys(props)
+    const missingRequired = [...required].filter((k) => values[k] == null || values[k] === "")
+    const invalid = fieldKeys.filter((k) => {
+        const value = values[k]
+        if (value == null || value === "") return false
+        const spec = props[k]
+        return (spec.type === "integer" && !Number.isInteger(value))
+            || (spec.type === "number" && !Number.isFinite(value))
+            || (spec.type === "array" && !Array.isArray(value))
+            || (spec.type === "object" && (typeof value !== "object" || Array.isArray(value)))
+            || Boolean(spec.enum?.length && !spec.enum.includes(value))
+    })
+    const canCall = missingRequired.length === 0 && invalid.length === 0
 
     const callMutation = useMutation({
         mutationFn: async () => {
-            const res = await fetch(`/api/v1/tool-catalog/${tool.name}`, {
+            const res = await fetch(`/api/v1/tool-catalog/${encodeURIComponent(tool.name)}`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(values),
+                body: JSON.stringify(Object.fromEntries(Object.entries(values).filter(([, value]) => value != null && value !== ""))),
             })
-            const data = await res.json()
-            if (!res.ok) {
-                throw new Error(data.detail || `请求失败 ${res.status}`)
+            const data = await res.json().catch(() => null)
+            if (!res.ok || data?.status !== "success") {
+                const detail = typeof data?.detail === "string" ? data.detail : ""
+                throw new Error(detail || `API 调用失败（HTTP ${res.status}）`)
             }
             return data
         },
@@ -139,17 +165,15 @@ function CatalogToolCard({ tool }: { tool: CatalogTool }) {
         },
     })
 
-    const missingRequired = [...required].filter((k) => values[k] === undefined || values[k] === "")
-
     return (
-        <Card className="bg-card/40 border-border/70">
+        <Card className="min-w-0 bg-card/40 border-border/70">
             <CardHeader className="flex flex-row items-start justify-between space-y-0 pb-2">
-                <div className="flex items-start gap-3">
+                <div className="flex min-w-0 items-start gap-3">
                     <div className="rounded-lg p-2 border border-border/70 bg-black text-foreground">
                         <Terminal className="h-5 w-5" />
                     </div>
-                    <div>
-                        <CardTitle className="text-base">{tool.name}</CardTitle>
+                    <div className="min-w-0 break-words">
+                        <CardTitle className="break-all text-base">{tool.name}</CardTitle>
                         <p className="text-xs text-muted-foreground mt-0.5">{tool.description}</p>
                         {tool.output_summary && (
                             <p className="text-[11px] text-muted-foreground/70 mt-1 leading-relaxed">
@@ -165,7 +189,7 @@ function CatalogToolCard({ tool }: { tool: CatalogTool }) {
                 )}
             </CardHeader>
             <CardContent>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                     <Button
                         size="sm"
                         className="h-8 rounded-lg text-xs"
@@ -178,23 +202,24 @@ function CatalogToolCard({ tool }: { tool: CatalogTool }) {
                     <Button
                         size="sm"
                         className="h-8 rounded-lg text-xs"
-                        onClick={() => callMutation.mutate()}
-                        disabled={callMutation.isPending || (open && missingRequired.length > 0)}
+                        onClick={() => { if (canCall) callMutation.mutate() }}
+                        disabled={callMutation.isPending || !canCall}
                     >
                         {callMutation.isPending ? (
                             <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
                         ) : (
                             <Play className="mr-1.5 h-3.5 w-3.5" />
                         )}
-                        调用
+                        调用 API
                     </Button>
-                    {open && missingRequired.length > 0 && (
+                    {missingRequired.length > 0 && (
                         <span className="text-[11px] text-muted-foreground/70">
                             必填：{missingRequired.join(", ")}
                         </span>
                     )}
                 </div>
 
+                {invalid.length > 0 && <p role="alert" className="mt-2 text-xs">参数格式不正确：{invalid.join(", ")}</p>}
                 {open && fieldKeys.length > 0 && (
                     <div className="mt-3 space-y-3 border-t border-border/60 pt-3">
                         {fieldKeys.map((k) => (
@@ -210,7 +235,7 @@ function CatalogToolCard({ tool }: { tool: CatalogTool }) {
                 )}
                 {open && fieldKeys.length === 0 && (
                     <p className="mt-3 border-t border-border/60 pt-3 text-xs text-muted-foreground">
-                        该工具无参数，直接点「调用」。
+                        该工具无参数。
                     </p>
                 )}
 
@@ -229,7 +254,11 @@ export default function CatalogToolsSection() {
         queryKey: ["toolCatalog"],
         queryFn: async () => {
             const res = await fetch("/api/v1/tool-catalog")
-            return res.json()
+            const payload = await res.json().catch(() => null)
+            if (!res.ok || payload?.status !== "success" || !Array.isArray(payload.result?.tools)) {
+                throw new Error(`业务工具 API 不可用（HTTP ${res.status}）`)
+            }
+            return payload
         },
     })
 
@@ -239,7 +268,7 @@ export default function CatalogToolsSection() {
         <div className="space-y-4">
             <div className="flex items-center justify-between">
                 <p className="text-xs text-muted-foreground">
-                    由「声明式工具注册中心」登记，自动同步到 MCP / API / CLI。点"调用"可在线执行真实后端能力。
+                    显示完整业务工具目录。「调用 API」直接请求 Prism 后端，不运行本机 CLI；调用前请核对参数和操作影响。
                 </p>
                 <Button variant="outline" size="sm" className="rounded-lg text-xs" onClick={() => refetch()}>
                     <RefreshCcw className="mr-1.5 h-3.5 w-3.5" />
@@ -255,7 +284,7 @@ export default function CatalogToolsSection() {
             )}
             {isError && (
                 <div className="rounded-xl border border-border/70 bg-card/40 py-12 text-center text-muted-foreground">
-                    业务工具加载失败，请确认后端 toolkit 已重启、/api/v1/tool-catalog 可用
+                    业务工具 API 加载失败，请刷新重试。
                 </div>
             )}
             {!isLoading && !isError && tools.length === 0 && (

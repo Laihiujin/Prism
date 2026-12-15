@@ -1,7 +1,7 @@
 "use client"
 
-import { useCallback, useEffect, useState, useMemo, Fragment, type ReactNode } from "react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useCallback, useEffect, useState, useMemo, useRef, Fragment, type ReactNode } from "react"
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { useParams, useRouter } from "next/navigation"
 import {
     Video,
@@ -21,7 +21,9 @@ import {
     MessageSquare,
     Coins,
     Star,
-    Send
+    Send,
+    Trash2,
+    Database
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -131,17 +133,108 @@ const PLATFORMS_CONFIG: Record<string, {
             { label: "总评论", key: "comments", icon: MessageCircle, color: "text-white" },
         ],
         metrics: ["views", "likes", "comments"]
+    },
+    weibo: {
+        label: "微博",
+        color: "from-black to-black",
+        stats: [
+            { label: "总播放", key: "views", icon: Eye, color: "text-white" },
+            { label: "总点赞", key: "likes", icon: Heart, color: "text-white" },
+            { label: "总评论", key: "comments", icon: MessageCircle, color: "text-white" },
+            { label: "总转发", key: "shares", icon: Send, color: "text-white" },
+            { label: "总收藏", key: "collects", icon: Bookmark, color: "text-white" },
+        ],
+        metrics: ["views", "likes", "comments", "shares", "collects"]
     }
+}
+
+type CollectionReport = {
+    status: "failed" | "partial" | "empty" | "success"
+    success: number
+    failed: number
+    total: number | null
+    errors: string[]
+    attemptedAt: string
+    recovery?: Array<{ session_id: string; platform: string }>
+}
+
+function metricValue(...values: unknown[]): number | null {
+    for (const value of values) {
+        if ((typeof value !== "number" && typeof value !== "string") || (typeof value === "string" && !value.trim())) continue
+        const number = Number(value)
+        if (Number.isFinite(number)) return number
+    }
+    return null
+}
+
+function analyticsErrorText(value: unknown): string {
+    if (typeof value === "string") return value.slice(0, 2000)
+    if (Array.isArray(value)) return value.map(analyticsErrorText).filter(Boolean).join("；")
+    if (value && typeof value === "object") {
+        const record = value as Record<string, unknown>
+        return analyticsErrorText(record.error || record.message || record.detail || record.msg) || JSON.stringify(value).slice(0, 2000)
+    }
+    return ""
+}
+
+function parseCollectionResult(payload: any, httpOk: boolean): CollectionReport {
+    const result = payload?.data && typeof payload.data === "object" ? payload.data : payload || {}
+    const success = metricValue(result.success, result.ok) ?? 0
+    const failed = metricValue(result.failed) ?? 0
+    const total = metricValue(result.total) ?? (success + failed || null)
+    const errors = (Array.isArray(result.errors) ? result.errors : [])
+        .map(analyticsErrorText).filter(Boolean)
+    const general = analyticsErrorText(payload?.error || payload?.detail)
+    if (general && !errors.includes(general)) errors.unshift(general)
+    let status: CollectionReport["status"] = "success"
+    if (httpOk && (payload?.code === "no_accounts" || result?.code === "no_accounts" || (total === 0 && failed === 0 && !errors.length && payload?.success !== false))) status = "empty"
+    else if (httpOk && success > 0 && (failed > 0 || errors.length > 0 || payload?.success === false)) status = "partial"
+    else if (!httpOk || payload?.success === false || (success === 0 && (failed > 0 || errors.length > 0))) status = "failed"
+    else if (failed > 0 || errors.length > 0) status = success > 0 ? "partial" : "failed"
+    else if (success === 0) {
+        status = "failed"
+        errors.push("采集响应未确认任何账号成功；不会把已有缓存当作刷新成功。")
+    }
+    if (status === "failed" && !errors.length) errors.push(analyticsErrorText(payload?.message) || "数据采集失败，后端未提供具体原因。")
+    const recovery = (Array.isArray(result.errors) ? result.errors : [])
+        .map((entry: any) => entry?.recovery)
+        .filter((entry: any) => typeof entry?.session_id === "string" && entry.session_id)
+    return { status, success, failed, total, errors, recovery, attemptedAt: new Date().toISOString() }
+}
+
+function formatMetric(value: unknown): string {
+    const number = metricValue(value)
+    if (number === null) return "未取得"
+    return number >= 10000 ? (number / 10000).toFixed(1) + "万" : number.toLocaleString()
 }
 
 export default function PlatformVideosPage() {
     const params = useParams()
     const platform = (params.platform as string) || "douyin"
     const config = PLATFORMS_CONFIG[platform] || PLATFORMS_CONFIG.douyin
+    const isChannels = platform === "channels" || platform === "tencent"
 
     const { toast } = useToast()
-    const queryClient = useQueryClient()
+    const { data: workspaceId } = useQuery({
+        queryKey: ["analytics-running-workspace"],
+        queryFn: async ({ signal }) => {
+            const response = await fetch("/api/v1/workspaces/current", { cache: "no-store", signal })
+            const value = await response.json()
+            if (!response.ok || typeof value?.id !== "string" || !value.id) throw new Error("无法确认当前工作区")
+            return value.id as string
+        },
+        refetchInterval: 5000,
+    })
     const [isCollecting, setIsCollecting] = useState(false)
+    // 视频号支持选择数据源：创作者后台（含播放量，慢）/ TikHub 公开接口（快，无播放量）/ 自动
+    const [dataSource, setDataSource] = useState<"auto" | "creator_center" | "tikhub">("auto")
+    const [collectionReport, setCollectionReport] = useState<CollectionReport | null>(null)
+    const collectController = useRef<AbortController | null>(null)
+    useEffect(() => {
+        setCollectionReport(null)
+        setIsCollecting(false)
+        return () => { collectController.current?.abort(); collectController.current = null }
+    }, [platform, workspaceId])
     const [isSheetOpen, setIsSheetOpen] = useState(false)
     const [sheetPage, setSheetPage] = useState(1)
     const [sheetPageSize, setSheetPageSize] = useState(20)
@@ -152,22 +245,42 @@ export default function PlatformVideosPage() {
     const [hotVideosPage, setHotVideosPage] = useState(1)
     const hotVideosPerPage = 20
 
+    // 删除/重抓操作状态
+    const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set())
+    const [recrawlingIds, setRecrawlingIds] = useState<Set<string>>(new Set())
+    const [isFullRecrawl, setIsFullRecrawl] = useState(false)
+    const [recrawlJobId, setRecrawlJobId] = useState<string | null>(null)
+
+    useEffect(() => {
+        setRecrawlJobId(null)
+        setSheetSearch("")
+        setSheetPage(1)
+        setHotVideosPage(1)
+        setExpandedRows({})
+    }, [workspaceId, platform])
+
     // Fetch video data for specific platform
-    const { data: videosData, isLoading, refetch } = useQuery({
-        queryKey: ["videos", platform],
-        queryFn: async () => {
+    const { data: videosData, isLoading, error: videosError, refetch } = useQuery({
+        queryKey: ["videos", workspaceId, platform],
+        enabled: Boolean(workspaceId),
+        queryFn: async ({ signal }) => {
             const params = new URLSearchParams()
             params.append("platform", platform)
-            params.append("limit", "50")
+            // 不设条数上限：库里有多少就展示多少（后端 limit 上限 10000）
+            params.append("limit", "10000")
 
-            const res = await fetch(`/api/analytics/videos?${params}`)
-            if (!res.ok) throw new Error("Failed to fetch videos")
-            return res.json()
+            params.set("workspace_id", workspaceId || "")
+            const res = await fetch(`/api/analytics/videos?${params}`, { signal, cache: "no-store" })
+            const payload = await res.json().catch(() => null)
+            if (!res.ok || !payload || payload.success === false) {
+                throw new Error(analyticsErrorText(payload?.error || payload?.detail) || `视频缓存读取失败（HTTP ${res.status}）`)
+            }
+            return payload
         },
         refetchInterval: 30000,
     })
 
-    const rawVideos = useMemo(() => videosData?.data || [], [videosData?.data])
+    const rawVideos = useMemo(() => Array.isArray(videosData?.data) ? videosData.data : [], [videosData?.data])
     const summary = videosData?.summary || null
 
     const normalizeCoverUrl = useCallback((raw: any) => {
@@ -191,13 +304,14 @@ export default function PlatformVideosPage() {
 
     const normalizeVideo = useCallback((video: any) => ({
         ...video,
-        views: video.views || video.playCount || video.play_count || 0,
-        likes: video.likes || video.likeCount || video.like_count || 0,
-        comments: video.comments || video.commentCount || video.comment_count || 0,
-        shares: video.shares || video.shareCount || video.share_count || 0,
-        collects: video.collects || video.collectCount || video.collect_count || video.favorites || 0,
-        coins: video.coins || 0,
-        danmaku: video.danmaku || 0,
+        metricsUnavailable: video.metrics_unavailable === true || (platform === "bilibili" && !parseRawData(video.rawData || video.raw_data)?.detail?.stat),
+        views: video.metrics_unavailable ? null : metricValue(video.views, video.playCount, video.play_count),
+        likes: video.metrics_unavailable || (platform === "bilibili" && !parseRawData(video.rawData || video.raw_data)?.detail?.stat) ? null : metricValue(video.likes, video.likeCount, video.like_count),
+        comments: video.metrics_unavailable ? null : metricValue(video.comments, video.commentCount, video.comment_count),
+        shares: video.metrics_unavailable || (platform === "bilibili" && !parseRawData(video.rawData || video.raw_data)?.detail?.stat) ? null : metricValue(video.shares, video.shareCount, video.share_count),
+        collects: video.metrics_unavailable || (platform === "bilibili" && !parseRawData(video.rawData || video.raw_data)?.detail?.stat) ? null : metricValue(video.collects, video.collectCount, video.collect_count, video.favorites),
+        coins: metricValue(video.coins, parseRawData(video.rawData || video.raw_data)?.detail?.stat?.coin),
+        danmaku: metricValue(video.danmaku, parseRawData(video.rawData || video.raw_data)?.detail?.stat?.danmaku),
         publish_time: video.publish_time || video.publishTime || video.publishDate || video.publish_date || "",
         cover_url: normalizeCoverUrl(
             video.cover_url || video.coverUrl || video.thumbnail || video.pic || video.cover || ""
@@ -211,7 +325,7 @@ export default function PlatformVideosPage() {
         account_name: video.accountName || video.account_name || "",
         platform: video.platform || platform,
         status: video.status || "",
-        collected_at: video.collectedAt || video.collected_at || "",
+        collected_at: video.collectedAt || video.collected_at || video.lastUpdated || video.last_updated || "",
         raw_data: parseRawData(video.raw_data || video.rawData || video.rawData || video.raw_data),
     }), [normalizeCoverUrl, parseRawData, platform])
 
@@ -250,67 +364,23 @@ export default function PlatformVideosPage() {
         return result
     }, [normalizeVideo, rawVideos])
 
-    const summaryStats = useMemo(() => {
-        if (!summary) {
-            return null
-        }
-        const views = summary.totalPlays || 0
-        const likes = summary.totalLikes || 0
-        const comments = summary.totalComments || 0
-        const collects = summary.totalCollects || 0
-        const shares = summary.totalShares || 0
-        const engagement = views > 0 ? Number(((likes + comments + shares) / views * 100).toFixed(2)) : 0
-        return {
-            views,
-            likes,
-            comments,
-            shares,
-            collects,
-            coins: 0,
-            danmaku: 0,
-            engagement
-        }
-    }, [summary])
-
-    // Calculate aggregate stats
-    const statsFromVideos = useMemo(() => {
-        const total = {
-            views: 0,
-            likes: 0,
-            comments: 0,
-            shares: 0,
-            collects: 0,
-            coins: 0,
-            danmaku: 0,
-            engagement: 0
-        }
-
-        videos.forEach((v: any) => {
-            total.views += (v.views || 0)
-            total.likes += (v.likes || 0)
-            total.comments += (v.comments || 0)
-            total.shares += (v.shares || 0)
-            total.collects += (v.collects || 0)
-            total.coins += (v.coins || 0)
-            total.danmaku += (v.danmaku || 0)
-        })
-
-        if (total.views > 0) {
-            total.engagement = Number(((total.likes + total.comments + total.shares) / total.views * 100).toFixed(2))
-        }
-
-        return total
-    }, [videos])
-
     const stats = useMemo(() => {
-        if (videos.length > 0) {
-            return statsFromVideos
+        const fields: Record<string, string> = { views: "totalPlays", likes: "totalLikes", comments: "totalComments", shares: "totalShares", collects: "totalCollects", coins: "totalCoins", danmaku: "totalDanmaku" }
+        const totals: Record<string, number | null> = {}
+        for (const [field, summaryField] of Object.entries(fields)) {
+            // Unknown measurements stay unknown; a partial sum is not a platform total.
+            const values = videos.map((video: any) => metricValue(video[field]))
+            totals[field] = values.length ? (values.some((value: number | null) => value === null) ? null : values.reduce((sum: number, value: number | null) => sum + (value ?? 0), 0)) : metricValue(summary?.[summaryField])
         }
-        if (summaryStats) {
-            return summaryStats
-        }
-        return statsFromVideos
-    }, [summaryStats, statsFromVideos, videos.length])
+        const { views, likes, comments, shares } = totals
+        totals.engagement = views !== null && views > 0 && likes !== null && comments !== null && shares !== null ? Number(((likes + comments + shares) / views * 100).toFixed(2)) : null
+        return totals
+    }, [summary, videos])
+
+    const lastCachedAt = useMemo(() => {
+        const dates = videos.map((video: any) => Date.parse(video.collected_at)).filter(Number.isFinite)
+        return dates.length ? new Date(Math.max(...dates)).toLocaleString() : "未提供缓存时间"
+    }, [videos])
 
     // 多维度评分算法 - 综合考虑播放、点赞、评论、收藏、分享
     const calculateVideoScore = useCallback((video: any) => {
@@ -355,16 +425,43 @@ export default function PlatformVideosPage() {
         })
     }, [calculateVideoScore, videos])
 
+    const detailPages = useInfiniteQuery({
+        queryKey: ["video-detail-pages", workspaceId, platform],
+        enabled: isSheetOpen && Boolean(workspaceId),
+        initialPageParam: 0,
+        queryFn: async ({ pageParam, signal }) => {
+            const params = new URLSearchParams({
+                platform, workspace_id: workspaceId || "", offset: String(pageParam), limit: "100", videos_only: "true",
+            })
+            const response = await fetch(`/api/analytics/videos?${params}`, { signal, cache: "no-store" })
+            const payload = await response.json()
+            if (!response.ok || !Array.isArray(payload?.data)) throw new Error(analyticsErrorText(payload?.error) || "明细读取失败")
+            return payload.data
+        },
+        getNextPageParam: (page, _allPages, lastOffset) => page.length === 100 ? lastOffset + 100 : undefined,
+        refetchOnWindowFocus: false,
+    })
+    const detailVideos = useMemo(() => {
+        const rows = detailPages.data?.pages
+        if (!rows) return sortedVideos
+        const unique = new Map<string, any>()
+        for (const row of rows.flat()) {
+            const video = normalizeVideo(row)
+            unique.set(String(row.id ?? video.video_id), video)
+        }
+        return [...unique.values()]
+    }, [detailPages.data, normalizeVideo, sortedVideos])
+
     const sheetFilteredVideos = useMemo(() => {
         const keyword = sheetSearch.trim().toLowerCase()
-        if (!keyword) return sortedVideos
-        return sortedVideos.filter((video: any) => [
+        if (!keyword) return detailVideos
+        return detailVideos.filter((video: any) => [
             video.title,
             video.video_id,
             video.account_name,
             video.author_name,
         ].some((value) => String(value || "").toLowerCase().includes(keyword)))
-    }, [sheetSearch, sortedVideos])
+    }, [sheetSearch, detailVideos])
 
     const sheetTotalPages = Math.max(1, Math.ceil(sheetFilteredVideos.length / sheetPageSize))
     const sheetVideos = useMemo(() => {
@@ -400,54 +497,141 @@ export default function PlatformVideosPage() {
     const videoCount = videos.length || summary?.totalVideos || 0
 
     const handleCollect = async () => {
+        if (collectController.current) return
+        const controller = new AbortController()
+        collectController.current = controller
         setIsCollecting(true)
         try {
             const res = await fetch(`/api/analytics/collect/${platform}`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode: "accounts", platform }),
+                body: JSON.stringify({ mode: "accounts", platform, ...(isChannels ? { data_source: dataSource } : {}) }),
+                signal: controller.signal,
             })
-            const data = await res.json()
-
-            if (res.ok && data.success !== false) {
-                const result = data?.data || {}
-                const okCount = result?.success ?? result?.ok ?? null
-                const failCount = result?.failed ?? null
-                const totalCount = result?.total ?? (typeof okCount === "number" && typeof failCount === "number" ? okCount + failCount : null)
-                let description = `已成功同步最新的视频表现数据`
-                if (totalCount != null) {
-                    description = `共处理 ${totalCount} 个账号：成功 ${okCount ?? 0}，失败 ${failCount ?? 0}`
-                } else if (okCount != null) {
-                    description = `成功同步 ${okCount} 个账号`
-                }
-                const firstError = Array.isArray(result?.errors) ? result.errors[0] : null
-                if (firstError?.error) {
-                    description += `（${firstError.error}）`
-                }
-                toast({
-                    variant: okCount === 0 && firstError ? "destructive" : "default",
-                    title: `${config.label} ${okCount === 0 && firstError ? "数据采集失败" : failCount > 0 ? "部分账号采集失败" : "数据采集完成"}`,
-                    description,
-                })
-                refetch()
-            } else {
-                throw new Error(data.error || "采集失败")
-            }
+            const payload = await res.json().catch(() => ({ success: false, error: `采集接口返回非 JSON 响应（HTTP ${res.status}）` }))
+            const report = parseCollectionResult(payload, res.ok)
+            if (controller.signal.aborted) return
+            setCollectionReport(report)
+            toast({ title: report.status === "failed" ? "数据采集失败" : report.status === "partial" ? "部分账号采集失败" : report.status === "empty" ? "没有可采集账号" : "数据采集完成", description: report.errors[0] || `成功 ${report.success}，失败 ${report.failed}`, variant: report.status === "failed" ? "destructive" : "default" })
+            // Only confirmed successful accounts can refresh the displayed cache.
+            if (report.success > 0) await refetch()
         } catch (error) {
-            toast({
-                title: "采集出错",
-                description: String(error),
-                variant: "destructive",
-            })
+            if (controller.signal.aborted) return
+            const message = error instanceof Error ? error.message : String(error)
+            setCollectionReport({ status: "failed", success: 0, failed: 0, total: null, errors: [message], attemptedAt: new Date().toISOString() })
         } finally {
-            setIsCollecting(false)
+            if (collectController.current === controller) { collectController.current = null; setIsCollecting(false) }
         }
     }
 
-    const formatNumber = (num: number) => {
-        if (num >= 10000) return (num / 10000).toFixed(1) + "万"
-        return num.toLocaleString()
+    const formatNumber = formatMetric
+
+    // 删除单条视频缓存（连带其趋势快照）
+    const handleDeleteVideo = async (video: any) => {
+        const id = String(video.video_id || video.videoId || video.id || "")
+        if (!id) {
+            toast({ title: "无法删除", description: "该视频缺少标识字段", variant: "destructive" })
+            return
+        }
+        if (!window.confirm(`确定删除「${video.title || id}」的缓存数据吗？将连带删除其历史趋势快照。`)) return
+        setDeletingIds(prev => new Set(prev).add(id))
+        try {
+            const res = await fetch("/api/analytics/videos", {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ platform, video_ids: [id] }),
+            })
+            const payload = await res.json().catch(() => null)
+            if (!res.ok || !payload || payload.success === false) {
+                throw new Error(payload?.error || `删除失败（HTTP ${res.status}）`)
+            }
+            toast({ title: "已删除", description: payload.message || `已删除「${video.title || id}」` })
+            await refetch()
+        } catch (error) {
+            toast({ title: "删除失败", description: error instanceof Error ? error.message : String(error), variant: "destructive" })
+        } finally {
+            setDeletingIds(prev => { const next = new Set(prev); next.delete(id); return next })
+        }
     }
+
+    // 单条重抓：只针对该视频所属账号启动一次重抓任务
+    const handleRecrawlVideo = async (video: any) => {
+        const id = String(video.video_id || video.videoId || video.id || "")
+        const accountId = String(video.account_id || video.accountId || "")
+        if (!accountId) {
+            toast({ title: "无法重抓", description: "该视频缺少账号信息", variant: "destructive" })
+            return
+        }
+        setRecrawlingIds(prev => new Set(prev).add(id || accountId))
+        try {
+            const res = await fetch("/api/analytics/videos", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ platform, account_ids: [accountId] }),
+            })
+            const payload = await res.json().catch(() => null)
+            if (!res.ok || !payload || payload.success === false) {
+                throw new Error(payload?.error || `重抓启动失败（HTTP ${res.status}）`)
+            }
+            toast({ title: "重抓已启动", description: `账号 ${accountId} 的数据重抓进行中，完成后缓存自动更新` })
+            await refetch()
+        } catch (error) {
+            toast({ title: "重抓失败", description: error instanceof Error ? error.message : String(error), variant: "destructive" })
+        } finally {
+            setRecrawlingIds(prev => { const next = new Set(prev); next.delete(id || accountId); return next })
+        }
+    }
+
+    // 全量重抓（B站解除页数限制后的全量抓取走此入口）
+    const handleFullRecrawl = async () => {
+        if (isFullRecrawl || !workspaceId) return
+        if (!window.confirm(`确定对 ${config.label} 全量重抓吗？任务在后台执行，逐批落库，页面会随采集进度自动刷新。`)) return
+        setIsFullRecrawl(true)
+        try {
+            const res = await fetch("/api/analytics/videos", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ platform, workspace_id: workspaceId }),
+            })
+            const payload = await res.json().catch(() => null)
+            if (!res.ok || !payload || payload.success === false) {
+                throw new Error(payload?.error || `全量重抓启动失败（HTTP ${res.status}）`)
+            }
+            const jobId = payload.data?.job_id || null
+            setRecrawlJobId(jobId)
+            toast({ title: "全量重抓已启动", description: jobId ? `任务 ${jobId} 后台执行中` : "后台执行中" })
+        } catch (error) {
+            toast({ title: "全量重抓失败", description: error instanceof Error ? error.message : String(error), variant: "destructive" })
+        } finally {
+            setIsFullRecrawl(false)
+        }
+    }
+
+    // 全量重抓任务进度轮询（页面缓存每 30s 自动 refetch，这里只补任务结束提示）
+    useEffect(() => {
+        if (!recrawlJobId) return
+        const timer = setInterval(async () => {
+            try {
+                const res = await fetch(`/api/analytics/videos?recrawl_job_id=${encodeURIComponent(recrawlJobId)}`)
+                const payload = await res.json().catch(() => null)
+                const status = payload?.data?.status
+                if (status && status !== "running") {
+                    clearInterval(timer)
+                    setRecrawlJobId(null)
+                    const result = payload?.data?.result || {}
+                    toast({
+                        title: status === "failed" ? "全量重抓失败" : status === "partial" ? "全量重抓部分完成" : "全量重抓完成",
+                        description: status === "failed"
+                            ? (result.error || "任务执行失败")
+                            : `更新 ${result.videos_updated ?? "?"} 条视频${result.failed ? `；${result.failed} 个账号未完成` : ""}`,
+                        variant: status === "failed" ? "destructive" : "default",
+                    })
+                    await refetch()
+                }
+            } catch { /* 轮询失败静默，下轮重试 */ }
+        }, 15000)
+        return () => clearInterval(timer)
+    }, [recrawlJobId, refetch, toast])
 
     const formatDuration = (value: number) => {
         if (!value) return "-"
@@ -547,6 +731,37 @@ export default function PlatformVideosPage() {
                             <BarChart3 className="mr-1.5 h-3.5 w-3.5" />
                             明细表格
                         </Button>
+                        {isFullRecrawl || recrawlJobId ? (
+                            <Button
+                                variant="outline"
+                                disabled
+                                className="h-8 border-border bg-card/40 px-2.5 text-xs text-foreground"
+                            >
+                                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                                {recrawlJobId ? "全量重抓中..." : "启动中..."}
+                            </Button>
+                        ) : (
+                            <Button
+                                variant="outline"
+                                onClick={handleFullRecrawl}
+                                className="h-8 border-border bg-card/40 px-2.5 text-xs text-foreground hover:bg-card/60"
+                            >
+                                <Database className="mr-1.5 h-3.5 w-3.5" />
+                                全量重抓
+                            </Button>
+                        )}
+                        {isChannels && (
+                            <Select value={dataSource} onValueChange={(v) => setDataSource(v as typeof dataSource)}>
+                                <SelectTrigger className="h-8 w-[168px] border-border bg-card/40 px-2.5 text-xs text-foreground">
+                                    <SelectValue placeholder="数据源" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="auto">自动（后台优先，失败回退）</SelectItem>
+                                    <SelectItem value="creator_center">创作者后台（含播放量·慢）</SelectItem>
+                                    <SelectItem value="tikhub">TikHub 公开（快·无播放量）</SelectItem>
+                                </SelectContent>
+                            </Select>
+                        )}
                         <Button
                             onClick={handleCollect}
                             disabled={isCollecting}
@@ -565,6 +780,21 @@ export default function PlatformVideosPage() {
                     </div>
                 }
             />
+
+            <div className="border border-border bg-card/40 p-3 text-xs space-y-2" aria-live="polite">
+                <p className="text-muted-foreground">当前展示：已保存的历史缓存 · 最近缓存时间：{lastCachedAt}。刷新失败不会更新缓存时间，发布时间不代表采集时间。</p>
+                {videosError && <p role="alert" className="text-destructive">视频缓存读取失败：{videosError instanceof Error ? videosError.message : String(videosError)}</p>}
+                {collectionReport && <div role={collectionReport.status === "failed" || collectionReport.status === "partial" ? "alert" : "status"} className="space-y-2">
+                    <p className="font-medium">{collectionReport.status === "failed" ? "本次采集失败；以下仍为原缓存，不是最新数据。" : collectionReport.status === "partial" ? "本次部分成功；失败账号仍保留原缓存。" : collectionReport.status === "empty" ? "没有可采集账号，请先添加并登录平台账号。" : "本次采集完成；仅成功账号的缓存已更新。"}</p>
+                    <p>本次尝试：{new Date(collectionReport.attemptedAt).toLocaleString()} · 成功 {collectionReport.success}，失败 {collectionReport.failed}{collectionReport.total !== null ? `，共 ${collectionReport.total} 个账号` : ""}</p>
+                    {collectionReport.errors.length > 0 && <ul className="list-disc pl-4 space-y-1 break-words">{collectionReport.errors.map((message, index) => <li key={index}>{message}</li>)}</ul>}
+                    {collectionReport.recovery?.map((entry) => <Button key={entry.session_id} variant="outline" size="sm" onClick={() => {
+                        sessionStorage.setItem("prism-active-browser", JSON.stringify({ id: entry.session_id, platform: entry.platform, kind: "creator" }))
+                        window.dispatchEvent(new Event("prism-browser-open"))
+                    }}>打开账号浏览器检查登录 / 验证</Button>)}
+                    {collectionReport.status !== "success" && <Button variant="outline" size="sm" disabled={isCollecting} onClick={handleCollect}>{isCollecting ? "正在重试…" : "重试采集"}</Button>}
+                </div>}
+            </div>
 
             {/* Platform Banner Header - Unique Design element */}
             <div className={cn(
@@ -585,7 +815,7 @@ export default function PlatformVideosPage() {
 
                     <div className="grid grid-cols-2 gap-px border border-border/50 bg-border/50 md:flex md:gap-px">
                         <div className="bg-black/80 backdrop-blur-md px-3 py-2 min-w-[120px]">
-                            <p className="text-[10px] text-muted-foreground mb-0.5">今日新增播放</p>
+                            <p className="text-[10px] text-muted-foreground mb-0.5">缓存总播放（非今日新增）</p>
                             <div className="flex items-baseline gap-2">
                                 <span className="text-base font-bold text-foreground">{formatNumber(stats.views)}</span>
                                 <Badge className="bg-black text-foreground border-0 text-[9px] h-3.5">
@@ -597,7 +827,7 @@ export default function PlatformVideosPage() {
                         <div className="bg-black/80 backdrop-blur-md px-3 py-2 min-w-[120px]">
                             <p className="text-[10px] text-muted-foreground mb-0.5">平均互动率</p>
                             <div className="flex items-baseline gap-2">
-                                <span className="text-base font-bold text-foreground">{stats.engagement}%</span>
+                                <span className="text-base font-bold text-foreground">{stats.engagement === null ? "未取得" : `${stats.engagement}%`}</span>
                                 <Zap className="h-3 w-3 text-white" />
                             </div>
                         </div>
@@ -623,11 +853,11 @@ export default function PlatformVideosPage() {
                         </CardHeader>
                         <CardContent className="p-3 pt-0">
                             <div className="text-xl font-bold text-foreground">
-                                {formatNumber((stats as any)[item.key] || 0)}
+                                {formatNumber(stats[item.key])}
                             </div>
                             <p className="text-[10px] text-foreground/40 mt-0.5 flex items-center gap-1">
                                 <TrendingUp className="h-2.5 w-2.5" />
-                                较上周期持平
+                                缓存汇总 · 未取得指标不记为 0
                             </p>
                         </CardContent>
                     </Card>
@@ -657,22 +887,22 @@ export default function PlatformVideosPage() {
                         <>
                             {/* 双栏布局 */}
                             <div className="grid md:grid-cols-2 gap-px mb-3 bg-border/50">
-                                {/* 左栏 */}
-                                <div className="space-y-px">
-                                    {hotVideosData.leftColumn.map((video: any, idx: number) => (
-                                        <div key={idx} className="group flex items-start gap-2 p-2 bg-card/30 hover:bg-card/50 transition-colors border border-transparent hover:border-border/70">
+                                {hotVideosData.leftColumn.flatMap((video: any, idx: number) =>
+                                    [video, hotVideosData.rightColumn[idx]].filter(Boolean)
+                                ).map((video: any, idx: number) => (
+                                        <div key={video.video_id || idx} data-testid="hot-video-card" className="group h-full min-h-32 flex items-start gap-2 p-2 bg-card/30 hover:bg-card/50 transition-colors border border-transparent hover:border-border/70">
                                             <div className="relative shrink-0">
                                                 <img
-                                                    src={video.cover_url || "/placeholder-video.png"}
-                                                    className="w-11 h-14 object-cover border border-border"
+                                                    src={video.cover_url || "/placeholder-video.svg"}
+                                                    className="w-20 h-28 object-cover border border-border"
                                                     alt=""
                                                 />
                                                 <div className="absolute top-0 left-0 bg-black/80 px-1 py-0.5 text-[9px] text-foreground/90 font-bold">
-                                                    #{(hotVideosPage - 1) * hotVideosPerPage + idx * 2 + 1}
+                                                    #{(hotVideosPage - 1) * hotVideosPerPage + idx + 1}
                                                 </div>
                                             </div>
                                             <div className="flex-1 min-w-0 flex flex-col">
-                                                <h4 className="text-xs text-foreground font-medium line-clamp-2 leading-snug mb-1">
+                                                <h4 className="text-xs text-foreground font-medium line-clamp-2 min-h-8 leading-snug mb-1">
                                                     {video.title || "未命名视频"}
                                                 </h4>
                                                 <div className="flex items-center gap-1.5 mb-1 text-[10px] text-muted-foreground">
@@ -695,26 +925,50 @@ export default function PlatformVideosPage() {
                                                         <span className="text-[11px] font-medium text-foreground">{formatNumber(video.views)}</span>
                                                     </div>
                                                     <div className="flex items-center gap-1">
-                                                        <span className="text-[9px] text-muted-foreground">赞</span>
-                                                        <span className="text-[11px] font-medium text-foreground">{formatNumber(video.likes)}</span>
+                                                        <span className="text-[9px] text-muted-foreground">点赞</span>
+                                                        <span className="text-[11px] font-medium text-foreground">{video.metricsUnavailable ? "未取得" : formatNumber(video.likes)}</span>
                                                     </div>
                                                     <div className="flex items-center gap-1">
-                                                        <span className="text-[9px] text-muted-foreground">评</span>
+                                                        <span className="text-[9px] text-muted-foreground">评论</span>
                                                         <span className="text-[11px] font-medium text-foreground">{formatNumber(video.comments)}</span>
                                                     </div>
                                                     <div className="flex items-center gap-1">
-                                                        <span className="text-[9px] text-muted-foreground">藏</span>
-                                                        <span className="text-[11px] font-medium text-foreground">{formatNumber(video.collects)}</span>
+                                                        <span className="text-[9px] text-muted-foreground">收藏</span>
+                                                        <span className="text-[11px] font-medium text-foreground">{video.metricsUnavailable ? "未取得" : formatNumber(video.collects)}</span>
                                                     </div>
                                                     <div className="flex items-center gap-1">
-                                                        <span className="text-[9px] text-muted-foreground">享</span>
-                                                        <span className="text-[11px] font-medium text-foreground">{formatNumber(video.shares)}</span>
+                                                        <span className="text-[9px] text-muted-foreground">分享</span>
+                                                        <span className="text-[11px] font-medium text-foreground">{video.metricsUnavailable ? "未取得" : formatNumber(video.shares)}</span>
                                                     </div>
                                                     <Button
                                                         size="sm"
                                                         variant="ghost"
-                                                        onClick={() => handleOpenVideo(video)}
+                                                        onClick={() => handleRecrawlVideo(video)}
+                                                        disabled={recrawlingIds.has(String(video.video_id || video.videoId || video.id || video.account_id || ""))}
                                                         className="h-6 w-6 p-0 hover:bg-accent/50 ml-auto"
+                                                        title="重抓该视频账号的数据"
+                                                    >
+                                                        <RefreshCw className={cn("h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground transition-colors", recrawlingIds.has(String(video.video_id || "")) && "animate-spin")} />
+                                                    </Button>
+                                                    <Button
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        onClick={() => handleDeleteVideo(video)}
+                                                        disabled={deletingIds.has(String(video.video_id || video.videoId || video.id || ""))}
+                                                        className="h-6 w-6 p-0 hover:bg-destructive/20"
+                                                        title="删除该视频的缓存数据"
+                                                    >
+                                                        {deletingIds.has(String(video.video_id || "")) ? (
+                                                            <Loader2 className="h-3.5 w-3.5 animate-spin text-destructive" />
+                                                        ) : (
+                                                            <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive transition-colors" />
+                                                        )}
+                                                    </Button>
+                                                    <Button
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        onClick={() => handleOpenVideo(video)}
+                                                        className="h-6 w-6 p-0 hover:bg-accent/50"
                                                         title="在浏览器中打开"
                                                     >
                                                         <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground transition-colors" />
@@ -726,80 +980,7 @@ export default function PlatformVideosPage() {
                                                 </div>
                                             </div>
                                         </div>
-                                    ))}
-                                </div>
-
-                                {/* 右栏 */}
-                                <div className="space-y-2">
-                                    {hotVideosData.rightColumn.map((video: any, idx: number) => (
-                                        <div key={idx} className="group flex items-start gap-2 p-2 rounded-lg bg-card/20 hover:bg-card/40 transition-all border border-border/20 hover:border-border/70">
-                                            <div className="relative shrink-0">
-                                                <img
-                                                    src={video.cover_url || "/placeholder-video.png"}
-                                                    className="w-24 h-32 object-cover rounded-lg border border-border"
-                                                    alt=""
-                                                />
-                                                <div className="absolute top-1 left-1 bg-card/80 backdrop-blur-md px-2 py-0.5 rounded-md text-xs text-foreground/90 font-bold">
-                                                    #{(hotVideosPage - 1) * hotVideosPerPage + idx * 2 + 2}
-                                                </div>
-                                            </div>
-                                            <div className="flex-1 min-w-0 flex flex-col">
-                                                <h4 className="text-foreground font-medium line-clamp-2 leading-snug mb-2">
-                                                    {video.title || "未命名视频"}
-                                                </h4>
-                                                <div className="flex items-center gap-2 mb-2 text-xs text-muted-foreground">
-                                                    {video.author_avatar ? (
-                                                        <img
-                                                            src={video.author_avatar}
-                                                            className="h-4 w-4 rounded-full object-cover border border-border/70"
-                                                            alt=""
-                                                        />
-                                                    ) : (
-                                                        <div className="h-4 w-4 rounded-full bg-black" />
-                                                    )}
-                                                    <span className="truncate">{video.author_name || "作者未填写"}</span>
-                                                </div>
-
-                                                {/* 详细数据展示 - 横向一排 */}
-                                                <div className="flex items-center gap-3 mb-2">
-                                                    <div className="flex items-center gap-1">
-                                                        <span className="text-[10px] text-muted-foreground">播放</span>
-                                                        <span className="text-xs font-medium text-foreground">{formatNumber(video.views)}</span>
-                                                    </div>
-                                                    <div className="flex items-center gap-1">
-                                                        <span className="text-[10px] text-muted-foreground">点赞</span>
-                                                        <span className="text-xs font-medium text-foreground">{formatNumber(video.likes)}</span>
-                                                    </div>
-                                                    <div className="flex items-center gap-1">
-                                                        <span className="text-[10px] text-muted-foreground">评论</span>
-                                                        <span className="text-xs font-medium text-foreground">{formatNumber(video.comments)}</span>
-                                                    </div>
-                                                    <div className="flex items-center gap-1">
-                                                        <span className="text-[10px] text-muted-foreground">收藏</span>
-                                                        <span className="text-xs font-medium text-foreground">{formatNumber(video.collects)}</span>
-                                                    </div>
-                                                    <div className="flex items-center gap-1">
-                                                        <span className="text-[10px] text-muted-foreground">分享</span>
-                                                        <span className="text-xs font-medium text-foreground">{formatNumber(video.shares)}</span>
-                                                    </div>
-                                                    <Button
-                                                        size="sm"
-                                                        variant="ghost"
-                                                        onClick={() => handleOpenVideo(video)}
-                                                        className="h-6 w-6 p-0 hover:bg-accent/50 ml-auto"
-                                                        title="在浏览器中打开"
-                                                    >
-                                                        <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground transition-colors" />
-                                                    </Button>
-                                                </div>
-
-                                                <div className="text-[10px] text-foreground/30 truncate">
-                                                    {video.publish_time || "刚刚"}
-                                                </div>
-                                            </div>
-                                        </div>
-                                    ))}
-                                </div>
+                                ))}
                             </div>
 
                             {/* 分页控件 */}
@@ -856,7 +1037,7 @@ export default function PlatformVideosPage() {
                                     ))}
                                 </SelectContent>
                             </Select>
-                            <span>共 {sheetFilteredVideos.length} 条</span>
+                            <span>{detailPages.hasNextPage ? "已加载 " : "共 "}{sheetFilteredVideos.length} 条{detailPages.isError ? " · 明细加载失败" : ""}</span>
                         </div>
                     </SheetHeader>
 
@@ -1014,6 +1195,10 @@ export default function PlatformVideosPage() {
                                 上一页
                             </Button>
                             <span>{sheetPage} / {sheetTotalPages}</span>
+                            {detailPages.hasNextPage && <Button variant="outline" size="sm" className="h-7 text-xs"
+                                disabled={detailPages.isFetchingNextPage} onClick={() => void detailPages.fetchNextPage()}>
+                                {detailPages.isFetchingNextPage ? "正在加载…" : "继续加载历史明细"}
+                            </Button>}
                             <Button
                                 variant="ghost"
                                 size="sm"

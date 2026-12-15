@@ -120,7 +120,9 @@ async function ensureRuntime(root, data, options = {}) {
   const mm = process.env.PRISM_MICROMAMBA || (fs.existsSync(embedded) ? embedded : path.join(bin, process.platform === 'win32' ? 'micromamba.exe' : 'micromamba'));
   const env = { ...process.env, PRISM_ENV_DIR: envDir, PRISM_COMPONENT_ENV_DIR: path.join(data, 'envs', 'components'), PRISM_RUNTIME_DATA_DIR: data,
     PRISM_HERMES_HOME: process.env.PRISM_HERMES_HOME || path.join(data, 'hermes-home'), HERMES_HOME: process.env.PRISM_HERMES_HOME || path.join(data, 'hermes-home'),
-    PRISM_MICROMAMBA: mm, MAMBA_ROOT_PREFIX: path.join(data, 'mamba'), PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+    PRISM_MICROMAMBA: mm, MAMBA_ROOT_PREFIX: path.join(data, 'mamba'),
+    // Keep the package cache inside runtime data; the user-level ~/.mamba/pkgs lockfile crashes micromamba on Windows.
+    CONDA_PKGS_DIRS: process.env.CONDA_PKGS_DIRS || path.join(data, 'mamba', 'pkgs'), PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
   const lock = path.join(data, '.provision-lock');
   try { fs.mkdirSync(lock); } catch {
     let owner;

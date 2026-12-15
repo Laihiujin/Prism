@@ -8,12 +8,43 @@ B站上传模块 - 平台层统一入口
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..base import BasePlatform
-from ..path_utils import resolve_cookie_file, resolve_video_file
+from ..path_utils import resolve_cookie_file, resolve_image_file, resolve_video_file
+from utils.constant import bilibili_zone_name, normalize_bilibili_tid
+
+logger = logging.getLogger(__name__)
+
+
+def _derive_bilibili_covers(source: str) -> tuple[str, str] | None:
+    """把一张封面中心裁成 B站草稿通道要求的 4:3 与 16:9 两份。
+
+    写入 runtime-data/derived-covers/（不污染素材库）。失败返回 None，由调用方回退。
+    """
+    import os
+    from PIL import Image, ImageOps
+
+    src = resolve_image_file(source)
+    if not src or not Path(src).is_file():
+        return None
+    root = Path(os.getenv("PRISM_RUNTIME_DATA_DIR") or Path(__file__).resolve().parents[3] / "runtime-data")
+    out_dir = root / "derived-covers"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[str] = []
+    try:
+        with Image.open(src) as picture:
+            image = picture.convert("RGB")
+            for name, size in (("4x3", (1146, 860)), ("16x9", (1920, 1080))):
+                out = out_dir / f"{Path(src).stem}_{name}.png"
+                ImageOps.fit(image, size, method=Image.Resampling.LANCZOS).save(out, format="PNG")
+                paths.append(str(out))
+    except Exception:
+        return None
+    return (paths[0], paths[1])
 
 
 class BilibiliUpload(BasePlatform):
@@ -53,6 +84,39 @@ class BilibiliUpload(BasePlatform):
         ps = kwargs.get("platform_settings") or {}
         if not isinstance(ps, dict):
             ps = {}
+        # B站投稿只接受“叶子分区”：面板/预设里常存父分区（科技=188），直接提交会被记为
+        # 未分区。这里统一归一到叶子 tid；草稿通道按名称选分区，同样用叶子名称兜底。
+        category_id = normalize_bilibili_tid(category_id)
+        if not ps.get("category"):
+            # 草稿/原生投稿页按分区名选。默认 160→「日常」在新版分区列表里已不存在，
+            # 所以只用预设/请求里显式给的 tid；都没有时由 browser_draft 报「分区必填」。
+            from uploader.bilibili_uploader.browser_draft import resolve_category
+            explicit_tid = ps.get("tid") or (category_id if category_id not in (None, 0, 21, 160) else None)
+            zone_name = resolve_category("", explicit_tid)
+            if zone_name:
+                ps = dict(ps)
+                ps["category"] = zone_name
+        # 批量发布只带一张封面（thumbnail_path）时，草稿通道要求 4:3 + 16:9 两张，
+        # 用同一张图中心裁切派生两份（不改动素材库原图）。
+        legacy_cover = str(kwargs.get("thumbnail_path") or "")
+        if legacy_cover and not (ps.get("cover_4x3") and ps.get("cover_16x9")):
+            derived = _derive_bilibili_covers(legacy_cover)
+            if derived:
+                ps = dict(ps)
+                ps.setdefault("cover_4x3", derived[0])
+                ps.setdefault("cover_16x9", derived[1])
+                logger.info("[B站] 未配置 4:3/16:9 封面，已从 %s 派生 %s / %s",
+                            legacy_cover, derived[0], derived[1])
+        if ps.get("save_as_draft"):
+            if video_parts:
+                raise ValueError("分P稿件暂不支持存草稿，未提交")
+            return await self._save_draft(account_file, title, file_path, tags, description, ps)
+        if ps.get("commercial") or ps.get("native_page"):
+            if video_parts:
+                raise ValueError("分P稿件暂不支持浏览器原生投稿，未提交")
+            if publish_date:
+                raise ValueError("浏览器原生投稿暂不支持定时发布")
+            return await self._publish_commercial(account_file, title, file_path, tags, description, ps)
         copyright = int(kwargs.get("copyright") or ps.get("copyright") or 1)
         if copyright not in (1, 2):
             raise ValueError("B站版权类型必须为自制或转载")
@@ -153,6 +217,73 @@ class BilibiliUpload(BasePlatform):
         await loop.run_in_executor(None, uploader.upload)
         parts_desc = f"（含 {1 + len(video_parts)} 个分P）" if video_parts else ""
         return {"success": True, "message": f"上传成功{parts_desc}"}
+
+    async def _save_draft(self, account_file, title, file_path, tags, description, ps, *, publish: bool = False) -> Dict[str, Any]:
+        from uploader.bilibili_uploader.browser_draft import BilibiliDraftRequest, save_bilibili_draft, publish_bilibili_commercial
+
+        raw_tags = ps.get("tags") or tags or []
+        if isinstance(raw_tags, str):
+            import re
+            raw_tags = [item for item in re.split(r"[#\s,，]+", raw_tags) if item]
+        copyright_raw = ps.get("copyright")
+        copyright_val = int(copyright_raw) if copyright_raw not in (None, "") else None
+        statement = str(ps.get("creation_statement") or "").strip()
+        statement_info: Dict[str, Any] = {"source": "explicit"}
+        if statement in ("", "auto") and copyright_val != 2:
+            # 预设里 creation_statement 留空或写 auto：按素材管理里的内容标记选（含AI → 含AI生成内容）
+            from fastapi_app.services.material_labels import resolve_bilibili_statement
+            statement_info = resolve_bilibili_statement(file_id=ps.get("file_id"), file_path=str(file_path))
+            statement = statement_info["statement"]
+        elif statement == "auto":
+            statement = ""
+        cover_4x3 = str(ps.get("cover_4x3") or "")
+        cover_16x9 = str(ps.get("cover_16x9") or "")
+        # 预设里常存素材库相对文件名（如 V3-4-3 横封面.jpg），按素材目录解析成绝对路径
+        cover_4x3 = resolve_image_file(cover_4x3) if cover_4x3 else ""
+        cover_16x9 = resolve_image_file(cover_16x9) if cover_16x9 else ""
+        request = BilibiliDraftRequest(
+            cookie_file=account_file,
+            file_path=file_path,
+            title=title,
+            description=str(ps.get("description") or description or ""),
+            tags=list(raw_tags),
+            cover_4x3=cover_4x3,
+            cover_16x9=cover_16x9,
+            matrix_covers=(
+                [{"cover_4x3": cover_4x3, "cover_16x9": cover_16x9}]
+                if ps.get("matrix_same_as_main") and cover_4x3 and cover_16x9 else []
+            ),
+            only_self=bool(ps.get("is_only_self")),
+            creation_statement=statement,
+            category=str(ps.get("category") or ""),
+            tid=ps.get("tid"),
+            copyright=copyright_val,
+            source=str(ps.get("source") or ""),
+            no_reprint=(bool(ps.get("no_reprint")) if ps.get("no_reprint") not in (None, "") else None),
+            commercial=bool(ps.get("commercial")),
+            commercial_tab=str(ps.get("commercial_tab") or ""),
+            commercial_option=str(ps.get("commercial_option") or ""),
+            commercial_industry=str(ps.get("commercial_industry") or ""),
+            commercial_brand=str(ps.get("commercial_brand") or ""),
+            commercial_form=str(ps.get("commercial_form") or ""),
+            hide_in_space=True if ps.get("hide_in_space") else None,
+            watermark=ps.get("watermark"),
+            dolby=True if ps.get("dolby") else None,
+            lossless_music=True if ps.get("lossless_music") else None,
+            close_danmu=True if ps.get("up_close_danmu") else None,
+            close_reply=True if ps.get("up_close_reply") else None,
+            selection_reply=True if ps.get("up_selection_reply") else None,
+            dynamic=str(ps.get("dynamic") or ""),
+        )
+        result = await (publish_bilibili_commercial(request) if publish else save_bilibili_draft(request))
+        ok_text = ("B站已确认投稿" if ps.get("commercial") else "B站已通过原生投稿页发布") if publish else "已存入B站草稿箱，未发布"
+        fail_text = ("B站商业投稿未确认" if ps.get("commercial") else "B站投稿未确认") if publish else f"草稿字段未全部生效：{result.get('mismatches')}"
+        result["message"] = ok_text if result.get("success") else fail_text
+        result["creation_statement_source"] = statement_info
+        return result
+
+    async def _publish_commercial(self, account_file, title, file_path, tags, description, ps) -> Dict[str, Any]:
+        return await self._save_draft(account_file, title, file_path, tags, description, ps, publish=True)
 
 
 bilibili_upload = BilibiliUpload()

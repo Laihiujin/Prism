@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_BACKEND_HOST = "127.0.0.1"
-DEFAULT_BACKEND_PORT = 9200
+DEFAULT_BACKEND_PORT = 7000
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RUNTIME_FILE = REPO_ROOT / "runtime-data" / "runtime.json"
 
@@ -23,7 +23,15 @@ def _validated_port(value: object) -> int:
 def _runtime_state() -> dict:
     try:
         value = json.loads(RUNTIME_FILE.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
+        if not isinstance(value, dict):
+            return {}
+        # Historical auto/discovered ports are observations, not configuration.
+        # Only an explicitly configured non-default port may survive a restart.
+        if value.get("backend_port") != DEFAULT_BACKEND_PORT and value.get("source") not in {
+            "PRISM_BACKEND_PORT", "PRISM_BACKEND_URL"
+        }:
+            return {}
+        return value
     except (OSError, ValueError, TypeError):
         return {}
 

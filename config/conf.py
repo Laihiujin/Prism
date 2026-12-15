@@ -35,6 +35,7 @@ _local_chrome_raw = (
 
 def _find_preferred_local_chrome() -> str:
     for pattern in (
+        Path.home() / "Library/Caches/ms-playwright" / "chromium-*" / "chrome-mac-arm64" / "Google Chrome for Testing.app" / "Contents/MacOS/Google Chrome for Testing",
         Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
         Path.home() / "Applications" / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome",
         BASE_DIR.parent / "browsers" / "chromium" / "hibbiki-*" / "Chrome-bin" / "chrome.exe",
@@ -62,7 +63,7 @@ if _local_chrome_raw:
     else:
         LOCAL_CHROME_PATH = str(_chrome_path.resolve())
     _preferred_chrome = _find_preferred_local_chrome()
-    if _preferred_chrome and _is_legacy_bundled_chrome(LOCAL_CHROME_PATH):
+    if _preferred_chrome and (not Path(LOCAL_CHROME_PATH).is_file() or _is_legacy_bundled_chrome(LOCAL_CHROME_PATH)):
         LOCAL_CHROME_PATH = _preferred_chrome
 else:
     LOCAL_CHROME_PATH = _find_preferred_local_chrome()

@@ -107,9 +107,12 @@ class BatchPublishService:
             uploader = get_uploader_by_platform_code(platform)
 
             # 抖音：避免把 hashtags 混进标题
-            upload_title = str(title or "").splitlines()[0].strip()
-            if platform == 3 and "#" in upload_title:
-                upload_title = upload_title.split("#", 1)[0].strip()
+            if platform == 3:
+                # 抖音：定稿标题不取首行、不删 # 后内容；由 validate_douyin_title 在上传前直接报错
+                from myUtils.douyin_title import validate_douyin_title
+                upload_title = validate_douyin_title(title)
+            else:
+                upload_title = str(title or "").splitlines()[0].strip()
 
             # 兼容旧数据：cookie_file/video_path 可能只有文件名（相对路径）
             raw_cookie_file = cookie_file
@@ -157,7 +160,10 @@ class BatchPublishService:
                         data=data,
                     )
                 finally:
+                    verification_metadata = publishing.get()
                     publishing.reset(verification_token)
+                    from myUtils.persona_publish_browser import close_publish_browsers
+                    await close_publish_browsers(verification_metadata)
                 cookie_manager.update_account(account_id, status='valid')
                 return {
                     "success": True,
@@ -213,6 +219,9 @@ class BatchPublishService:
             # B站发布配置：面板 tid/copyright/source/dynamic 经 platform_settings 透传
             bili_tid = ps.get("tid") or data.get("category_id")
             bili_category_id = int(bili_tid) if str(bili_tid or "").isdigit() else 160
+            # 父分区（科技=188 等）归一到叶子分区，否则 B站会存成“未分区”
+            from utils.constant import normalize_bilibili_tid
+            bili_category_id = normalize_bilibili_tid(bili_category_id)
 
             result = await uploader.upload(
                 account_file=cookie_file,
@@ -249,18 +258,12 @@ class BatchPublishService:
             )
 
             # 检查结果中是否包含验证码标识
-            # 注意：post_video_* 函数可能没有返回值，如果执行成功（没抛出异常），则认为成功
-            if result is None:
-                # 没有返回值，但没抛出异常，认为成功
-                logger.info(f"[Publish] 发布成功: {account_id} @ platform_{platform}")
-                cookie_manager.update_account(account_id, status='valid')
-                return {
-                    "success": True,
-                    "account_id": account_id,
-                    "platform": platform,
-                    "video_url": None,
-                    "published_at": now_beijing_iso()
-                }
+            # 没有返回值 / 不是 dict：不能当作成功（可能已发布也可能没发），按「未确认」报错，不自动重试
+            if not isinstance(result, dict):
+                logger.error(f"[Publish] 上传器未返回明确结果（{type(result).__name__}）: {account_id} @ platform_{platform}")
+                raise Exception("PUBLISH_UNVERIFIED: 上传器没有返回明确结果，可能已发布也可能未发布；请到平台核实，不要直接重试")
+            if result.get('needs_verification') or result.get('status') == 'unknown':
+                raise Exception("PUBLISH_UNVERIFIED: " + str(result.get('message') or '发布结果未确认，请到平台核实，不要直接重试'))
 
             if result and result.get('captcha_required'):
                 logger.warning(f"[Publish] 检测到验证码: {account_id} @ platform_{platform}")
@@ -280,6 +283,20 @@ class BatchPublishService:
                     account_id=account_id,
                     platform=platform
                 )
+
+            if result and result.get('success') and (result.get('saved_as') == 'draft' or result.get('preview_requested')):
+                mode = 'preview' if result.get('preview_requested') else 'draft'
+                logger.info(f"[Publish] 已完成{mode}，未发布: {account_id} @ platform_{platform}")
+                cookie_manager.update_account(account_id, status='valid')
+                return {
+                    "success": True,
+                    "account_id": account_id,
+                    "platform": platform,
+                    "video_url": None,
+                    "published_at": None,
+                    "saved_as": mode,
+                    "message": result.get('message'),
+                }
 
             if result and result.get('success'):
                 logger.info(f"[Publish] 发布成功: {account_id} @ platform_{platform}")

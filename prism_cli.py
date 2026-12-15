@@ -141,6 +141,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     # MCP 服务（stdio）：prism mcp —— 供 AI 工具直接接入
     roots.add_parser("mcp", help="启动 Prism MCP 服务（stdio，供 AI 工具/智能体接入）")
+    roots.add_parser("agent-mcp", help="启动 Prism agent MCP 服务（stdio，暴露 Hermes agent 本身；沙箱限定 Prism 项目）")
+    capabilities_cmd = roots.add_parser("capabilities", help="完整动态工具/CLI/skill能力清单（JSON）")
+    capabilities_cmd.add_argument("--brief", action="store_true", help="省略工具参数schema")
+    skill_cmd = roots.add_parser("skill", help="发现或读取项目自有技能")
+    skill_sub = skill_cmd.add_subparsers(dest="action", required=True)
+    skill_sub.add_parser("list", help="列出所有项目技能（JSON）")
+    skill_show = skill_sub.add_parser("show", help="读取一个技能原文")
+    skill_show.add_argument("name")
+    integrations_cmd = roots.add_parser("integrations", help="导出外侧Agent接入片段，不覆盖全局配置")
+    integrations_sub = integrations_cmd.add_subparsers(dest="action", required=True)
+    integration_export = integrations_sub.add_parser("export")
+    integration_export.add_argument("--output", type=Path, required=True)
 
     for name in ("douyin", "kuaishou", "xiaohongshu"):
         actions = roots.add_parser(name).add_subparsers(dest="action", required=True)
@@ -165,12 +177,33 @@ def build_parser() -> argparse.ArgumentParser:
             video.add_argument("--mini-program-name", default="", help="挂载小程序/对象名")
             video.add_argument("--mini-program-type", default="", help="挂载对象类型")
             video.add_argument("--preview", action="store_true", help="预览模式：跑完上传+填表后停在发布前，绝不真正发布")
+            draft = add_save_draft(actions, "douyin")
+            draft.add_argument("--thumbnail-landscape", type=existing_file)
+            draft.add_argument("--thumbnail-portrait", type=existing_file)
+            draft.add_argument("--who-can-see", default="")
+            draft.add_argument("--marketing-declaration", action="store_true")
+            draft.add_argument("--declaration", default="")
+            draft.add_argument("--paid-price", type=float, default=0)
+            draft.add_argument("--paid-title", default="")
         add_note(actions, name)
 
     actions = roots.add_parser("bilibili").add_subparsers(dest="action", required=True)
     add_login_check(actions, "bilibili", runtime_flags=False)
     video = add_video(actions, "bilibili", thumbnail=True)
     video.add_argument("--tid", required=True, type=int)
+    draft = add_save_draft(actions, "bilibili")
+    draft.add_argument("--cover-4x3", type=existing_file)
+    draft.add_argument("--cover-16x9", type=existing_file)
+    draft.add_argument("--matrix-cover", nargs=2, action="append", metavar=("COVER_4X3", "COVER_16X9"), help="封面矩阵一组，可重复，最多 5 组")
+    draft.add_argument("--only-self", action="store_true")
+    draft.add_argument("--commercial", action="store_true", help="增加商业推广信息，默认 视频带货·投稿后再添加商品")
+    draft.add_argument("--commercial-tab", default="")
+    draft.add_argument("--commercial-option", default="")
+    draft.add_argument("--commercial-industry", default="")
+    draft.add_argument("--commercial-brand", default="")
+    draft.add_argument("--hide-in-space", action="store_true")
+    draft.add_argument("--close-danmu", action="store_true")
+    draft.add_argument("--close-reply", action="store_true")
 
     actions = roots.add_parser("channels", aliases=["tencent"]).add_subparsers(dest="action", required=True)
     add_login_check(actions, "channels")
@@ -179,7 +212,13 @@ def build_parser() -> argparse.ArgumentParser:
     video.add_argument("--thumbnail-portrait", type=existing_file)
     video.add_argument("--short-title")
     video.add_argument("--category", type=int)
-    video.add_argument("--draft", action="store_true")
+    video.add_argument("--cover-3x4", type=existing_file, help="个人主页卡片封面 3:4（等同 --thumbnail-portrait）")
+    video.add_argument("--cover-4x3", type=existing_file, help="分享卡片封面 4:3（等同 --thumbnail-landscape）")
+    video.add_argument("--draft", action="store_true", help="改为只存草稿，不发表")
+    draft = add_save_draft(actions, "channels")
+    draft.add_argument("--cover-3x4", type=existing_file)
+    draft.add_argument("--cover-4x3", type=existing_file)
+    draft.add_argument("--marketing-mark", action="store_true")
 
     actions = roots.add_parser("baijiahao", aliases=["baijia"]).add_subparsers(dest="action", required=True)
     add_login_check(actions, "baijiahao")
@@ -199,6 +238,42 @@ def build_parser() -> argparse.ArgumentParser:
     add_login_check(actions, "twitter", runtime_flags=False)
     add_video(actions, "twitter", scheduling=False, thumbnail=True)
     return parser
+
+
+def add_save_draft(actions: Any, name: str) -> argparse.ArgumentParser:
+    command = actions.add_parser("save-draft", help=f"Save one video as a {name} draft; never publishes")
+    command.add_argument("--account", required=True)
+    command.add_argument("--file", required=True, type=existing_file)
+    command.add_argument("--title", required=True)
+    command.add_argument("--desc", "--description", default="")
+    command.add_argument("--tags", default="")
+    return command
+
+
+def draft_params(platform: str, args: argparse.Namespace, path: Path) -> dict[str, Any]:
+    """Map save-draft flags to the tool parameters, dropping unset values."""
+    params: dict[str, Any] = {
+        "account_file": str(path), "file_path": str(args.file), "title": args.title,
+        "description": args.desc, "tags": [item for item in args.tags.replace("，", ",").split(",") if item.strip()],
+    }
+    for name in ("cover_4x3", "cover_16x9", "cover_3x4", "only_self", "commercial", "commercial_tab", "commercial_option",
+                 "commercial_industry", "commercial_brand", "hide_in_space", "close_danmu", "close_reply", "marketing_mark",
+                 "thumbnail_landscape", "thumbnail_portrait", "who_can_see", "marketing_declaration", "declaration",
+                 "paid_price", "paid_title"):
+        value = getattr(args, name, None)
+        if value:
+            params[name] = str(value) if isinstance(value, Path) else value
+    if getattr(args, "matrix_cover", None):
+        params["matrix_covers"] = [{"cover_4x3": a, "cover_16x9": b} for a, b in args.matrix_cover]
+    return params
+
+
+async def save_draft(platform: str, path: Path, args: argparse.Namespace) -> int:
+    from fastapi_app.services.tool_catalog import invoke
+
+    result = await invoke(f"save_draft_to_{platform}", **draft_params(platform, args, path))
+    print(json.dumps(result, ensure_ascii=False, default=str))
+    return EXIT_OK if isinstance(result, dict) and result.get("success") else EXIT_BUSINESS
 
 
 def login_result(value: Any, path: Path) -> dict[str, Any]:
@@ -326,7 +401,17 @@ async def upload_video(platform: str, path: Path, args: argparse.Namespace) -> N
         return
     elif platform == "channels":
         from uploader.tencent_uploader.main import TencentVideo
-        app = TencentVideo(args.title, str(args.file), tags, date, str(path), category=args.category, thumbnail_path=str(args.thumbnail) if args.thumbnail else None)
+        # 3:4 个人主页卡片 / 4:3 分享卡片。--thumbnail-portrait/landscape 保留为别名，
+        # 与 --draft 路由（dispatch 里把 portrait/landscape 映射到 cover_3x4/4x3）同一套语义。
+        cover_3x4 = args.cover_3x4 or args.thumbnail_portrait or args.thumbnail
+        cover_4x3 = args.cover_4x3 or args.thumbnail_landscape
+        app = TencentVideo(
+            args.title, str(args.file), tags, date, str(path),
+            category=args.category,
+            description=args.desc or "",
+            cover_3x4=str(cover_3x4) if cover_3x4 else "",
+            cover_4x3=str(cover_4x3) if cover_4x3 else "",
+        )
     elif platform == "baijiahao":
         from uploader.baijiahao_uploader.main import BaiJiaHaoVideo
         app = BaiJiaHaoVideo(args.title, str(args.file), tags, date, str(path))
@@ -341,12 +426,40 @@ async def upload_video(platform: str, path: Path, args: argparse.Namespace) -> N
     await app.main()
 
 
+def mcp_only_tools() -> dict[str, Any]:
+    """Tools the MCP server offers that are not in the declarative catalog."""
+    from fastapi_app.agent.mcp_server import _collect_tools
+    from fastapi_app.services.tool_catalog import all_tools
+
+    known = {tool.name for tool in all_tools()}
+    return {name: tool for name, tool in _collect_tools().items() if name not in known}
+
+
+async def invoke_mcp_tool(tool: dict[str, Any], params: dict[str, Any]) -> int:
+    from fastapi_app.agent.mcp_server import _call_tool
+
+    outcome = await _call_tool(tool, params)
+    text = outcome["content"][0]["text"]
+    if outcome.get("isError"):
+        print(json.dumps({"ok": False, "message": text, "data": None}, ensure_ascii=False))
+        return EXIT_BUSINESS
+    try:
+        data: Any = json.loads(text)
+    except ValueError:
+        data = text
+    print(json.dumps({"ok": True, "message": "", "data": data}, ensure_ascii=False, default=str))
+    return EXIT_OK
+
+
 async def dispatch_tool(args: argparse.Namespace) -> int:
     """prism tool list / prism tool invoke <name> --json '<params>'"""
     from fastapi_app.services.tool_catalog import all_tools, invoke
 
+    from fastapi_app.agent.mcp_server import _collect_tools
+    tools = await asyncio.to_thread(_collect_tools)
     if args.action == "list":
-        items = [{"name": t.name, "category": t.category, "description": t.description, "inputSchema": t.parameters} for t in all_tools()]
+        categories = {t.name: t.category for t in all_tools()}
+        items = [{"name": t["name"], "category": categories.get(t["name"], "mcp"), "description": t["description"], "inputSchema": t["inputSchema"]} for t in tools.values()]
         print(json.dumps(items, ensure_ascii=False, indent=2))
         return 0
     if args.action == "invoke":
@@ -356,6 +469,8 @@ async def dispatch_tool(args: argparse.Namespace) -> int:
         if not isinstance(params, dict):
             print(json.dumps({"ok": False, "message": "--json 必须是 JSON 对象", "data": None}, ensure_ascii=False))
             return EXIT_USAGE
+        if args.name in tools:
+            return await invoke_mcp_tool(tools[args.name], params)
         result = await invoke(args.name, **params)
         # 统一输出为 {"ok","message","data"} 信封：
         if isinstance(result, dict) and "error" in result:
@@ -389,6 +504,12 @@ async def dispatch_mcp(args: argparse.Namespace) -> int:
     """prism mcp -> 启动 MCP stdio 服务（阻塞直到客户端断开）"""
     from fastapi_app.agent.mcp_server import main as mcp_main
     return await asyncio.to_thread(mcp_main)
+
+
+async def dispatch_agent_mcp(args: argparse.Namespace) -> int:
+    """prism agent-mcp -> 启动 agent MCP stdio 服务（沙箱限定 Prism，暴露 Hermes agent）"""
+    from fastapi_app.agent.agent_mcp_server import main as agent_mcp_main
+    return await asyncio.to_thread(agent_mcp_main)
 
 
 async def dispatch_twitter(args: argparse.Namespace) -> int:
@@ -455,6 +576,20 @@ async def dispatch_twitter(args: argparse.Namespace) -> int:
 
 
 async def dispatch(args: argparse.Namespace) -> int:
+    if args.platform in {"capabilities", "skill", "integrations"}:
+        from fastapi_app.services.agent_capabilities import capability_manifest, skill_inventory, read_skill, export_integrations
+        if args.platform == "capabilities":
+            result = await asyncio.to_thread(capability_manifest, not args.brief)
+        elif args.platform == "skill":
+            if args.action == "show":
+                result = await asyncio.to_thread(read_skill, args.name)
+                print(result["content"])
+                return EXIT_OK
+            result = await asyncio.to_thread(skill_inventory)
+        else:
+            result = await asyncio.to_thread(export_integrations, args.output)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return EXIT_OK
     if args.platform == "tool":
         return await dispatch_tool(args)
     if args.platform == "accounts":
@@ -463,6 +598,8 @@ async def dispatch(args: argparse.Namespace) -> int:
         return await dispatch_history(args)
     if args.platform == "mcp":
         return await dispatch_mcp(args)
+    if args.platform == "agent-mcp":
+        return await dispatch_agent_mcp(args)
     platform = {"tencent": "channels", "baijia": "baijiahao", "tk": "tiktok", "yt": "youtube", "x": "twitter"}.get(args.platform, args.platform)
     if platform == "twitter":
         return await dispatch_twitter(args)
@@ -481,6 +618,14 @@ async def dispatch(args: argparse.Namespace) -> int:
         await upload_note(platform, path, args)
         print(json.dumps({"success": True, "platform": platform, "kind": "note"}, ensure_ascii=False))
         return 0
+    if args.action == "save-draft":
+        return await save_draft(platform, path, args)
+    if args.action == "upload-video" and getattr(args, "draft", False):
+        # --draft used to be accepted and ignored, which published the video.
+        args.cover_4x3 = getattr(args, "cover_4x3", None) or args.thumbnail_landscape
+        args.cover_3x4 = getattr(args, "cover_3x4", None) or args.thumbnail_portrait
+        args.desc = getattr(args, "desc", "")
+        return await save_draft(platform, path, args)
     if args.action == "upload-video":
         await upload_video(platform, path, args)
         print(json.dumps({"success": True, "platform": platform, "kind": "video"}, ensure_ascii=False))

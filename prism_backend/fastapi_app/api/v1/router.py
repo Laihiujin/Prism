@@ -16,6 +16,8 @@ from .tasks.router import router as tasks_router
 from .tasks.distribution_alias import router as distribution_router
 from .recovery.router import router as recovery_router
 from .data.router import router as data_router
+from .official_data_center.router import router as official_data_router  # 官方数据中台（巨量/星图/蒲公英/花火）
+from .sentiment.router import router as sentiment_router  # 舆情控制中台（抖音/小红书关键词监控）
 from .ai.router import router as ai_router
 from .ai.threads_router import router as ai_threads_router
 from .ai_prompts.router import router as ai_prompts_router  # AI配置管理
@@ -44,9 +46,11 @@ from .platforms.xiaohongshu.router import router as xiaohongshu_router
 from .platforms.tencent.router import router as tencent_router
 from .platforms.bilibili.router_biliup import router as bilibili_router  # 使用 biliup 版本
 from .platforms.tasks.router import router as platform_tasks_router
+from .platforms.weibo_qrcode import router as weibo_qrcode_router  # 微博扫码登录 /platforms/weibo/qrcode/*
+from .platforms.wechat_mp import router as wechat_mp_router  # 微信公众号登录 /platforms/wechat-mp/login/*
 from .tools.router import router as tools_router
-from .ccswitch.router import router as ccswitch_router  # CC Switch 桥接（读取本机 cc-switch 库并应用到项目内）
-from .tool_catalog.router import router as tool_catalog_router  # 声明式工具注册中心（能力暴露为 tool）
+from .tool_catalog.router import router as tool_catalog_router, mcp_http_router  # 声明式工具注册中心（能力暴露为 tool）
+from .workspaces import router as workspaces_router  # 多工作区（环境隔离）
 
 # 创建API路由器
 api_router = APIRouter()
@@ -64,6 +68,8 @@ api_router.include_router(distribution_router)  # /tasks/distribution 扫码登�
 api_router.include_router(tasks_router)  # 通用 /tasks/{task_id} 必须排在分发路由之后
 api_router.include_router(recovery_router)  # router 已自带 /recovery 前缀
 api_router.include_router(data_router)  # router 已自带 /data 前缀
+api_router.include_router(official_data_router)  # router 已自带 /official-data 前缀
+api_router.include_router(sentiment_router)  # router 已自带 /sentiment 前缀
 api_router.include_router(ai_router)  # router 已自带 /ai 前缀
 api_router.include_router(ai_threads_router, prefix="/ai")  # 嵌套在 /ai/threads 下
 api_router.include_router(ai_prompts_router, tags=["AI配置管理"])  # AI配置管理 /ai-prompts
@@ -92,9 +98,12 @@ api_router.include_router(xiaohongshu_router)  # router 已自带 /platforms/xia
 api_router.include_router(tencent_router)  # router 已自带 /platforms/tencent 前缀
 api_router.include_router(bilibili_router)  # router 已自带 /platforms/bilibili 前缀
 api_router.include_router(platform_tasks_router)  # router 已自带 /platforms/tasks 前缀
+api_router.include_router(weibo_qrcode_router)  # router 已自带 /platforms/weibo 前缀（微博扫码登录）
+api_router.include_router(wechat_mp_router)  # router 已自带 /platforms/wechat-mp/login 前缀（公众号）
 api_router.include_router(tools_router)  # 开发者工具 /tools 前缀
-api_router.include_router(ccswitch_router)  # /ccswitch 前缀
 api_router.include_router(tool_catalog_router)  # 声明式工具目录 /tool-catalog 前缀
+api_router.include_router(mcp_http_router)  # MCP Streamable HTTP /mcp 前缀（供外部 AI Agent 直连）
+api_router.include_router(workspaces_router)  # 多工作区 /workspaces 前缀
 
 
 @api_router.get("/ping")

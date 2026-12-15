@@ -21,6 +21,13 @@ EXCLUDED_INSTALL_SOURCES = {
 
 PROVIDERS: tuple[dict[str, Any], ...] = (
     {
+        "id": "google-chrome-linux", "name": "Google Chrome（Linux 完整浏览器）",
+        "category": "chromium-browser", "repository": "google/chrome", "managedBy": "google-official",
+        "installable": True, "userSelectable": True, "defaultDownload": False,
+        "trust": "google-official-https", "labels": ["Google 官方", "完整浏览器", "与 Firefox 并存"],
+        "assets": {"linux-x64": r"google-chrome-stable_current_amd64\.deb$"},
+    },
+    {
         "id": "local",
         "name": "Local browsers",
         "category": "local",
@@ -73,7 +80,7 @@ PROVIDERS: tuple[dict[str, Any], ...] = (
             # installer must inspect the mounted app before activation.
             "darwin-unknown": r"_macos\.dmg$",
             "win32-x64": r"_windows_x64\.zip$",
-            "linux-x64": r"_x86_64_linux\.tar\.xz$",
+            "linux-x64": r"[-_]x86_64_linux\.tar\.xz$",
         },
     },
     {

@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 // Platform types
-export type PlatformKey = "all" | "kuaishou" | "douyin" | "channels" | "xiaohongshu" | "bilibili" | "tiktok" | "youtube" | "twitter"
+export type PlatformKey = "all" | "kuaishou" | "douyin" | "channels" | "xiaohongshu" | "bilibili" | "tiktok" | "youtube" | "twitter" | "weibo"
 
 // Material interface
 export interface Material {
@@ -20,6 +20,8 @@ export interface Material {
   description?: string
   tags?: string
   cover_image?: string
+  // 素材用途：image（图文图片）/ cover（视频封面）；视频为空
+  kind?: "image" | "cover" | string
   // 兼容旧字段，可选
   size?: number
   duration?: number

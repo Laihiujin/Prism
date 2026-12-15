@@ -3,6 +3,7 @@
 支持高并发的登录和上传任务
 使用后台任务 + 任务队列实现
 """
+import os
 import uuid
 import asyncio
 import importlib
@@ -29,6 +30,24 @@ class TaskStatus(str, Enum):
     SUCCESS = "success"      # 成功
     FAILED = "failed"        # 失败
     TIMEOUT = "timeout"      # 超时
+    UNKNOWN = "unknown"      # 结果未确认（可能已发布）：需人工到平台核实，不得自动重试
+
+
+def classify_task_result(task_type: str, result) -> tuple:
+    """按执行结果决定任务状态：上传任务只有明确 success=True 的 dict 才算成功。
+
+    返回 (status, message)。非 dict / None / success 不是 True 都不会被当成成功；
+    结果自带 needs_verification 或 status=unknown 时记为 UNKNOWN（待核实，可能已发布）。
+    """
+    if task_type != "upload":
+        return TaskStatus.SUCCESS, "任务完成"
+    if not isinstance(result, dict):
+        return TaskStatus.UNKNOWN, f"上传器没有返回明确结果（{type(result).__name__}），请到平台核实，不要直接重试"
+    if result.get("success") is True:
+        return TaskStatus.SUCCESS, str(result.get("message") or "任务完成")
+    if result.get("needs_verification") or str(result.get("status") or "") == "unknown":
+        return TaskStatus.UNKNOWN, str(result.get("message") or "发布结果未确认，请到平台核实，不要直接重试")
+    return TaskStatus.FAILED, str(result.get("message") or result.get("error") or "上传失败")
 
 
 class Task:
@@ -182,11 +201,14 @@ class PlatformTaskManager:
                     # 执行任务
                     result = self._execute_task(task)
 
-                    # 任务成功
-                    task.status = TaskStatus.SUCCESS
+                    # 只有明确成功的结果才记成功；未确认的记 UNKNOWN（不自动重试）
+                    status, message = classify_task_result(getattr(task, "task_type", ""), result)
+                    task.status = status
                     task.result = result
                     task.progress = 100
-                    task.message = "任务完成"
+                    task.message = message
+                    if status != TaskStatus.SUCCESS:
+                        task.error = message
 
                 except Exception as e:
                     # 任务失败
@@ -254,7 +276,7 @@ class PlatformTaskManager:
 
         account_id = params.get("account_id") or params.get("id") or "task"
         resp = httpx.post(
-            "http://127.0.0.1:7001/qrcode/generate",
+            os.environ.get("AUTOMATION_WORKER_URL", "http://127.0.0.1:7001").rstrip("/") + "/qrcode/generate",
             params={"platform": platform, "account_id": account_id, "headless": True},
             timeout=30.0,
         )
@@ -308,7 +330,7 @@ class PlatformTaskManager:
             finally:
                 loop.close()
 
-            return result if isinstance(result, dict) else {"success": True, "message": "上传成功"}
+            return result
         
         elif platform == "xiaohongshu":
             xiaohongshu_upload = _load_platform_uploader("platforms.xiaohongshu.upload", "xiaohongshu_upload")
@@ -333,7 +355,7 @@ class PlatformTaskManager:
             finally:
                 loop.close()
 
-            return result if isinstance(result, dict) else {"success": True, "message": "上传成功"}
+            return result
 
         elif platform == "douyin":
             # 统一平台层入口（platforms/*）
@@ -359,7 +381,7 @@ class PlatformTaskManager:
             finally:
                 loop.close()
 
-            return result if isinstance(result, dict) else {"success": True, "message": "上传成功"}
+            return result
 
         elif platform == "tencent":
             # 统一平台层入口（platforms/*）
@@ -385,7 +407,7 @@ class PlatformTaskManager:
             finally:
                 loop.close()
 
-            return result if isinstance(result, dict) else {"success": True, "message": "上传成功"}
+            return result
 
         elif platform == "bilibili":
             bilibili_upload = _load_platform_uploader("platforms.bilibili.upload", "bilibili_upload")
@@ -409,7 +431,7 @@ class PlatformTaskManager:
             finally:
                 loop.close()
 
-            return result if isinstance(result, dict) else {"success": True, "message": "上传成功"}
+            return result
 
         elif platform in {"tiktok", "youtube"}:
             module_name = f"platforms.{platform}.upload"
@@ -435,7 +457,7 @@ class PlatformTaskManager:
             finally:
                 loop.close()
 
-            return result if isinstance(result, dict) else {"success": True, "message": "上传成功"}
+            return result
         
         else:
             raise ValueError(f"不支持的平台: {platform}")

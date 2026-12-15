@@ -380,7 +380,7 @@ export default function IPPoolPage() {
         max_bindings: 1
     })
 
-    const [qgLink, setQgLink] = useState("https://exclusive.proxy.qg.net/replace?key=880E8B24&num=1&area=&isp=0&format=json&distinct=false&keep_alive=1440")
+    const [qgLink, setQgLink] = useState("")
 
     return (
         <div className="space-y-8 px-4 py-4 md:px-6 md:py-6">

@@ -13,7 +13,7 @@ DouyinWebCrawler = DouyinWebCrawler()
 # 获取单个作品数据
 @router.get("/fetch_one_video", response_model=ResponseModel, summary="获取单个作品数据/Get single video data")
 async def fetch_one_video(request: Request,
-                          aweme_id: str = Query(examples={"example": {"value": "7372484719365098803"}}, description="作品id/Video id")):
+                          aweme_id: str = Query(openapi_examples={"example": {"value": "7372484719365098803"}}, description="作品id/Video id")):
     """
     # [中文]
     ### 用途:
@@ -53,7 +53,7 @@ async def fetch_one_video(request: Request,
             summary="获取用户主页作品数据/Get user homepage video data")
 async def fetch_user_post_videos(request: Request,
                                  sec_user_id: str = Query(
-                                     examples={"example": {"value": "MS4wLjABAAAANXSltcLCzDGmdNFI2Q_QixVTr67NiYzjKOIP5s03CAE"}},
+                                     openapi_examples={"example": {"value": "MS4wLjABAAAANXSltcLCzDGmdNFI2Q_QixVTr67NiYzjKOIP5s03CAE"}},
                                      description="用户sec_user_id/User sec_user_id"),
                                  max_cursor: int = Query(default=0, description="最大游标/Maximum cursor"),
                                  count: int = Query(default=20, description="每页数量/Number per page")):
@@ -102,7 +102,7 @@ async def fetch_user_post_videos(request: Request,
             summary="获取用户喜欢作品数据/Get user like video data")
 async def fetch_user_like_videos(request: Request,
                                  sec_user_id: str = Query(
-                                     examples={"example": {"value": "MS4wLjABAAAAW9FWcqS7RdQAWPd2AA5fL_ilmqsIFUCQ_Iym6Yh9_cUa6ZRqVLjVQSUjlHrfXY1Y"}},
+                                     openapi_examples={"example": {"value": "MS4wLjABAAAAW9FWcqS7RdQAWPd2AA5fL_ilmqsIFUCQ_Iym6Yh9_cUa6ZRqVLjVQSUjlHrfXY1Y"}},
                                      description="用户sec_user_id/User sec_user_id"),
                                  max_cursor: int = Query(default=0, description="最大游标/Maximum cursor"),
                                  counts: int = Query(default=20, description="每页数量/Number per page")):
@@ -150,7 +150,7 @@ async def fetch_user_like_videos(request: Request,
 @router.get("/fetch_user_collection_videos", response_model=ResponseModel,
             summary="获取用户收藏作品数据/Get user collection video data")
 async def fetch_user_collection_videos(request: Request,
-                                       cookie: str = Query(examples={"example": {"value": "YOUR_COOKIE"}},
+                                       cookie: str = Query(openapi_examples={"example": {"value": "YOUR_COOKIE"}},
                                                            description="用户网页版抖音Cookie/Your web version of Douyin Cookie"),
                                        max_cursor: int = Query(default=0, description="最大游标/Maximum cursor"),
                                        counts: int = Query(default=20, description="每页数量/Number per page")):
@@ -198,7 +198,7 @@ async def fetch_user_collection_videos(request: Request,
 @router.get("/fetch_user_mix_videos", response_model=ResponseModel,
             summary="获取用户合辑作品数据/Get user mix video data")
 async def fetch_user_mix_videos(request: Request,
-                                mix_id: str = Query(examples={"example": {"value": "7348687990509553679"}}, description="合辑id/Mix id"),
+                                mix_id: str = Query(openapi_examples={"example": {"value": "7348687990509553679"}}, description="合辑id/Mix id"),
                                 max_cursor: int = Query(default=0, description="最大游标/Maximum cursor"),
                                 counts: int = Query(default=20, description="每页数量/Number per page")):
     """
@@ -246,7 +246,7 @@ async def fetch_user_mix_videos(request: Request,
 @router.get("/fetch_user_live_videos", response_model=ResponseModel,
             summary="获取用户直播流数据/Get user live video data")
 async def fetch_user_live_videos(request: Request,
-                                 webcast_id: str = Query(examples={"example": {"value": "285520721194"}},
+                                 webcast_id: str = Query(openapi_examples={"example": {"value": "285520721194"}},
                                                          description="直播间webcast_id/Room webcast_id")):
     """
     # [中文]
@@ -287,7 +287,7 @@ async def fetch_user_live_videos(request: Request,
             response_model=ResponseModel,
             summary="获取指定用户的直播流数据/Get live video data of specified user")
 async def fetch_user_live_videos_by_room_id(request: Request,
-                                            room_id: str = Query(examples={"example": {"value": "7318296342189919011"}},
+                                            room_id: str = Query(openapi_examples={"example": {"value": "7318296342189919011"}},
                                                                  description="直播间room_id/Room room_id")):
     """
     # [中文]
@@ -328,7 +328,7 @@ async def fetch_user_live_videos_by_room_id(request: Request,
             response_model=ResponseModel,
             summary="获取直播间送礼用户排行榜/Get live room gift user ranking")
 async def fetch_live_gift_ranking(request: Request,
-                                  room_id: str = Query(examples={"example": {"value": "7356585666190461731"}},
+                                  room_id: str = Query(openapi_examples={"example": {"value": "7356585666190461731"}},
                                                        description="直播间room_id/Room room_id"),
                                   rank_type: int = Query(default=30, description="排行类型/Leaderboard type")):
     """
@@ -373,11 +373,11 @@ async def fetch_live_gift_ranking(request: Request,
             response_model=ResponseModel,
             summary="抖音直播间商品信息/Douyin live room product information")
 async def fetch_live_room_product_result(request: Request,
-                                         cookie: str = Query(examples={"example": {"value": "YOUR_COOKIE"}},
+                                         cookie: str = Query(openapi_examples={"example": {"value": "YOUR_COOKIE"}},
                                                              description="用户网页版抖音Cookie/Your web version of Douyin Cookie"),
-                                         room_id: str = Query(examples={"example": {"value": "7356742011975715619"}},
+                                         room_id: str = Query(openapi_examples={"example": {"value": "7356742011975715619"}},
                                                               description="直播间room_id/Room room_id"),
-                                         author_id: str = Query(examples={"example": {"value": "2207432981615527"}},
+                                         author_id: str = Query(openapi_examples={"example": {"value": "2207432981615527"}},
                                                                 description="作者id/Author id"),
                                          limit: int = Query(default=20, description="数量/Number")):
     """
@@ -429,7 +429,7 @@ async def fetch_live_room_product_result(request: Request,
             summary="获取指定用户的信息/Get information of specified user")
 async def handler_user_profile(request: Request,
                                sec_user_id: str = Query(
-                                   examples={"example": {"value": "MS4wLjABAAAAW9FWcqS7RdQAWPd2AA5fL_ilmqsIFUCQ_Iym6Yh9_cUa6ZRqVLjVQSUjlHrfXY1Y"}},
+                                   openapi_examples={"example": {"value": "MS4wLjABAAAAW9FWcqS7RdQAWPd2AA5fL_ilmqsIFUCQ_Iym6Yh9_cUa6ZRqVLjVQSUjlHrfXY1Y"}},
                                    description="用户sec_user_id/User sec_user_id")):
     """
     # [中文]
@@ -470,7 +470,7 @@ async def handler_user_profile(request: Request,
             response_model=ResponseModel,
             summary="获取单个视频评论数据/Get single video comments data")
 async def fetch_video_comments(request: Request,
-                               aweme_id: str = Query(examples={"example": {"value": "7372484719365098803"}}, description="作品id/Video id"),
+                               aweme_id: str = Query(openapi_examples={"example": {"value": "7372484719365098803"}}, description="作品id/Video id"),
                                cursor: int = Query(default=0, description="游标/Cursor"),
                                count: int = Query(default=20, description="数量/Number")):
     """
@@ -518,8 +518,8 @@ async def fetch_video_comments(request: Request,
             response_model=ResponseModel,
             summary="获取指定视频的评论回复数据/Get comment replies data of specified video")
 async def fetch_video_comments_reply(request: Request,
-                                     item_id: str = Query(examples={"example": {"value": "7354666303006723354"}}, description="作品id/Video id"),
-                                     comment_id: str = Query(examples={"example": {"value": "7354669356632638218"}},
+                                     item_id: str = Query(openapi_examples={"example": {"value": "7354666303006723354"}}, description="作品id/Video id"),
+                                     comment_id: str = Query(openapi_examples={"example": {"value": "7354669356632638218"}},
                                                              description="评论id/Comment id"),
                                      cursor: int = Query(default=0, description="游标/Cursor"),
                                      count: int = Query(default=20, description="数量/Number")):
@@ -700,9 +700,9 @@ async def generate_s_v_web_id(request: Request):
             summary="使用接口网址生成X-Bogus参数/Generate X-Bogus parameter using API URL")
 async def generate_x_bogus(request: Request,
                            url: str = Query(
-                               examples={"example": {"value": "https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=7148736076176215311&device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=Win32&browser_name=Edge&browser_version=117.0.2045.47&browser_online=true&engine_name=Blink&engine_version="}}),
+                               openapi_examples={"example": {"value": "https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=7148736076176215311&device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=Win32&browser_name=Edge&browser_version=117.0.2045.47&browser_online=true&engine_name=Blink&engine_version="}}),
                            user_agent: str = Query(
-                               examples={"example": {"value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.212 Safari/537.36"}})):
+                               openapi_examples={"example": {"value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.212 Safari/537.36"}})):
     """
     # [中文]
     ### 用途:
@@ -740,9 +740,9 @@ async def generate_x_bogus(request: Request,
             summary="使用接口网址生成A-Bogus参数/Generate A-Bogus parameter using API URL")
 async def generate_a_bogus(request: Request,
                            url: str = Query(
-                               examples={"example": {"value": "https://www.douyin.com/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=190500&version_name=19.5.0&cookie_enabled=true&browser_language=zh-CN&browser_platform=Win32&browser_name=Firefox&browser_online=true&engine_name=Gecko&os_name=Windows&os_version=10&platform=PC&screen_width=1920&screen_height=1080&browser_version=124.0&engine_version=122.0.0.0&cpu_core_num=12&device_memory=8&aweme_id=7372484719365098803"}}),
+                               openapi_examples={"example": {"value": "https://www.douyin.com/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=190500&version_name=19.5.0&cookie_enabled=true&browser_language=zh-CN&browser_platform=Win32&browser_name=Firefox&browser_online=true&engine_name=Gecko&os_name=Windows&os_version=10&platform=PC&screen_width=1920&screen_height=1080&browser_version=124.0&engine_version=122.0.0.0&cpu_core_num=12&device_memory=8&aweme_id=7372484719365098803"}}),
                            user_agent: str = Query(
-                               examples={"example": {"value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.212 Safari/537.36"}})):
+                               openapi_examples={"example": {"value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.212 Safari/537.36"}})):
     """
     # [中文]
     ### 用途:
@@ -782,7 +782,7 @@ async def generate_a_bogus(request: Request,
             summary="提取单个用户id/Extract single user id")
 async def get_sec_user_id(request: Request,
                           url: str = Query(
-                              examples={"example": {"value": "https://www.douyin.com/user/MS4wLjABAAAANXSltcLCzDGmdNFI2Q_QixVTr67NiYzjKOIP5s03CAE"}})):
+                              openapi_examples={"example": {"value": "https://www.douyin.com/user/MS4wLjABAAAANXSltcLCzDGmdNFI2Q_QixVTr67NiYzjKOIP5s03CAE"}})):
     """
     # [中文]
     ### 用途:
@@ -823,7 +823,7 @@ async def get_sec_user_id(request: Request,
              summary="提取列表用户id/Extract list user id")
 async def get_all_sec_user_id(request: Request,
                               url: List[str] = Body(
-                                  examples={"example": {"value": [
+                                  openapi_examples={"example": {"value": [
                                       "https://www.douyin.com/user/MS4wLjABAAAANXSltcLCzDGmdNFI2Q_QixVTr67NiYzjKOIP5s03CAE?vid=7285950278132616463",
                                       "https://www.douyin.com/user/MS4wLjABAAAAVsneOf144eGDFf8Xp9QNb1VW6ovXnNT5SqJBhJfe8KQBKWKDTWK5Hh-_i9mJzb8C",
                                       "长按复制此条消息，打开抖音搜索，查看TA的更多作品。 https://v.douyin.com/idFqvUms/",
@@ -879,7 +879,7 @@ async def get_all_sec_user_id(request: Request,
             response_model=ResponseModel,
             summary="提取单个作品id/Extract single video id")
 async def get_aweme_id(request: Request,
-                       url: str = Query(examples={"example": {"value": "https://www.douyin.com/video/7298145681699622182"}})):
+                       url: str = Query(openapi_examples={"example": {"value": "https://www.douyin.com/video/7298145681699622182"}})):
     """
     # [中文]
     ### 用途:
@@ -920,7 +920,7 @@ async def get_aweme_id(request: Request,
              summary="提取列表作品id/Extract list video id")
 async def get_all_aweme_id(request: Request,
                            url: List[str] = Body(
-                               examples={"example": {"value": [
+                               openapi_examples={"example": {"value": [
                                    "0.53 02/26 I@v.sE Fus:/ 你别太帅了郑润泽# 现场版live # 音乐节 # 郑润泽  https://v.douyin.com/iRNBho6u/ 复制此链接，打开Dou音搜索，直接观看视频!",
                                    "https://v.douyin.com/iRNBho6u/",
                                    "https://www.iesdouyin.com/share/video/7298145681699622182/?region=CN&mid=7298145762238565171&u_code=l1j9bkbd&did=MS4wLjABAAAAtqpCx0hpOERbdSzQdjRZw-wFPxaqdbAzsKDmbJMUI3KWlMGQHC-n6dXAqa-dM2EP&iid=MS4wLjABAAAANwkJuWIRFOzg5uCpDRpMj4OX-QryoDgn-yYlXQnRwQQ&with_sec_did=1&titleType=title&share_sign=05kGlqGmR4_IwCX.ZGk6xuL0osNA..5ur7b0jbOx6cc-&share_version=170400&ts=1699262937&from_aid=6383&from_ssr=1&from=web_code_link",
@@ -977,7 +977,7 @@ async def get_all_aweme_id(request: Request,
             response_model=ResponseModel,
             summary="提取列表直播间号/Extract list webcast id")
 async def get_webcast_id(request: Request,
-                         url: str = Query(examples={"example": {"value": "https://live.douyin.com/775841227732"}})):
+                         url: str = Query(openapi_examples={"example": {"value": "https://live.douyin.com/775841227732"}})):
     """
     # [中文]
     ### 用途:
@@ -1018,7 +1018,7 @@ async def get_webcast_id(request: Request,
              summary="提取列表直播间号/Extract list webcast id")
 async def get_all_webcast_id(request: Request,
                              url: List[str] = Body(
-                                 examples={"example": {"value": [
+                                 openapi_examples={"example": {"value": [
                                      "https://live.douyin.com/775841227732",
                                      "https://live.douyin.com/775841227732?room_id=7318296342189919011&enter_from_merge=web_share_link&enter_method=web_share_link&previous_page=app_code_link",
                                      'https://webcast.amemv.com/douyin/webcast/reflow/7318296342189919011?u_code=l1j9bkbd&did=MS4wLjABAAAAEs86TBQPNwAo-RGrcxWyCdwKhI66AK3Pqf3ieo6HaxI&iid=MS4wLjABAAAA0ptpM-zzoliLEeyvWOCUt-_dQza4uSjlIvbtIazXnCY&with_sec_did=1&use_link_command=1&ecom_share_track_params=&extra_params={"from_request_id":"20231230162057EC005772A8EAA0199906","im_channel_invite_id":"0"}&user_id=3644207898042206&liveId=7318296342189919011&from=share&style=share&enter_method=click_share&roomId=7318296342189919011&activity_info={}',

@@ -121,10 +121,24 @@ def _extract_version(path: Optional[Path]) -> Optional[str]:
 
 
 def resolve_chromium_path(browsers_root: Optional[Path] = None) -> Optional[Path]:
-    return _resolve_binary(browsers_root or patchright_root(), _CHROMIUM_BINARY_PATTERNS)
+    """项目内 Chromium 组件；Chrome for Testing（patchright chromium-*）已禁用。"""
+    if browsers_root is None:
+        from . import project_browsers
+
+        entry = project_browsers.default_executable("chromium")
+        if entry:
+            return Path(str(entry["executablePath"]))
+        return None
+    return _resolve_binary(browsers_root, _CHROMIUM_BINARY_PATTERNS)
 
 
 def resolve_firefox_path(browsers_root: Optional[Path] = None) -> Optional[Path]:
+    if browsers_root is None:
+        from . import project_browsers
+
+        entry = project_browsers.default_executable("firefox")
+        if entry:
+            return Path(str(entry["executablePath"]))
     return _resolve_binary(browsers_root or patchright_root(), _FIREFOX_BINARY_PATTERNS)
 
 
@@ -224,12 +238,48 @@ def _ensure_patchright() -> Dict[str, Any]:
     return res.returncode == 0, (res.stdout + res.stderr)
 
 
-def install_component(target: str) -> Dict[str, Any]:
+def _ensure_playwright() -> tuple[bool, str]:
+    """确保 playwright 已安装；未装则用 pip 安装。返回 (ok, 输出)。
+
+    Firefox 的运行时驱动是原生 playwright（见 utils.automation_provider 的
+    _EngineRouter），所以 Firefox 的浏览器 build 必须由同一套 driver 提供。
+    """
+    if _get_python_package_info("playwright")["installed"]:
+        return True, "playwright already installed"
+    res = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "playwright"],
+        cwd=str(_repo_root()),
+        env=_run_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **hidden_process_kwargs(),
+    )
+    return res.returncode == 0, (res.stdout + res.stderr)
+
+
+def install_component(target: str, *, force: bool = False) -> Dict[str, Any]:
     """下载并安装浏览器组件（chromium/firefox）或自动化运行时（patchright）。
 
-    统一用 patchright 下载浏览器 build 到 runtime-data 的 provider 版本目录。
+    Chromium 用 patchright 下载；Firefox 用 playwright 下载——必须与各自运行时
+    驱动保持一致，否则 Juggler 协议不配套，浏览器一启动就退出
+    （进程退出码 0xC0000409 / 3221225477）。
     """
     target = (target or "").strip().lower()
+    if target in {"chromium", "chrome-for-testing"}:
+        # Chrome for Testing 已按项目要求禁用（改用 Hibbiki / WinChrome 等原生组件）
+        return {
+            "success": False,
+            "output": "",
+            "error": "chrome_for_testing_disabled",
+            "message": "Chrome for Testing 已禁用；请在开发者工具中安装 Hibbiki Chromium / WinChrome / Fingerprint Chromium 等组件。",
+            "browserRuntimeInfo": browser_runtime_info(),
+        }
+    if target == "google-chrome-linux":
+        from .google_chrome_linux import install
+        result = install()
+        return {**result, "browserRuntimeInfo": browser_runtime_info()}
     if get_provider(target) and target not in {"local", "persona"}:
         return _install_github_provider(target)
     if target not in {"chromium", "firefox", "patchright"}:
@@ -240,7 +290,25 @@ def install_component(target: str) -> Dict[str, Any]:
             "browserRuntimeInfo": browser_runtime_info(),
         }
 
-    if target != "patchright":
+    patchright_root().mkdir(parents=True, exist_ok=True)
+    if target == "patchright":
+        cmd = [sys.executable, "-m", "pip", "install", "-U", "patchright"]
+    elif target == "firefox":
+        ok, note = _ensure_playwright()
+        if not ok:
+            return {
+                "success": False,
+                "output": note,
+                "error": "playwright install failed",
+                "browserRuntimeInfo": browser_runtime_info(),
+            }
+        # --force：组件目录里可能残留旧 patchright build（同样叫 firefox-<rev>），
+        # 不强制重装会被 playwright 当成"已安装"跳过，坏组件就永远修不好。
+        cmd = [sys.executable, "-m", "playwright", "install"]
+        if force:
+            cmd.append("--force")
+        cmd.append("firefox")
+    else:
         ok, note = _ensure_patchright()
         if not ok:
             return {
@@ -249,11 +317,6 @@ def install_component(target: str) -> Dict[str, Any]:
                 "error": "patchright install failed",
                 "browserRuntimeInfo": browser_runtime_info(),
             }
-
-    patchright_root().mkdir(parents=True, exist_ok=True)
-    if target == "patchright":
-        cmd = [sys.executable, "-m", "pip", "install", "-U", "patchright"]
-    else:
         cmd = [sys.executable, "-m", "patchright", "install", target]
 
     res = subprocess.run(
@@ -413,6 +476,13 @@ def _install_github_provider(provider_id: str) -> Dict[str, Any]:
 
 
 def apply_provider(provider_id: str) -> Dict[str, Any]:
+    if provider_id == "chromium":
+        return {
+            "success": False,
+            "error": "chrome_for_testing_disabled",
+            "message": "Chrome for Testing 已禁用；请应用 Hibbiki Chromium / WinChrome 等已安装组件。",
+            "browserRuntimeInfo": browser_runtime_info(),
+        }
     if provider_id in {"chromium", "firefox", "patchright"}:
         kind = "firefox" if provider_id == "firefox" else "chromium"
         executable = resolve_firefox_path() if kind == "firefox" else resolve_chromium_path()
@@ -449,6 +519,15 @@ def apply_provider(provider_id: str) -> Dict[str, Any]:
 
 
 def apply_local_browser(executable_path: str) -> Dict[str, Any]:
+    from . import project_browsers
+
+    if not project_browsers.allow_local_browsers():
+        return {
+            "success": False,
+            "error": "local_browser_disabled",
+            "message": "已禁止使用本机安装的浏览器；请应用项目内嵌组件（Hibbiki Chromium / Patchright Firefox 等）。",
+            "browserRuntimeInfo": browser_runtime_info(),
+        }
     from utils.chrome_detector import list_detected_browsers
 
     requested = Path(executable_path).expanduser().resolve()

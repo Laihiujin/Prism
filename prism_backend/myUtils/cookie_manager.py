@@ -65,6 +65,8 @@ PLATFORM_CODES = {
     "youtube": 7,
     "baijiahao": 8,
     "twitter": 9,
+    "weibo": 10,
+    "wechat_mp": 11,
 }
 CODE_TO_PLATFORM = {value: key for key, value in PLATFORM_CODES.items()}
 
@@ -406,6 +408,21 @@ class CookieManager:
             elif isinstance(cookie_data, list):
                 cookies_list = cookie_data
 
+            # 微博：浏览器登录时把 user_info.uid（以及 user_id 兜底）写进 cookie JSON；
+            # 个别场景 Cookie 项里会有 uid/_WEIBO_UID。取不到返回 None，不抛异常。
+            if platform == 'weibo' and isinstance(cookie_data, dict):
+                weibo_user_info = cookie_data.get('user_info') or {}
+                if isinstance(weibo_user_info, dict):
+                    for key in ('uid', 'user_id'):
+                        value = weibo_user_info.get(key)
+                        if value:
+                            return str(value)
+                for cookie in cookies_list:
+                    if isinstance(cookie, dict) and cookie.get('name') in ('uid', '_WEIBO_UID'):
+                        value = cookie.get('value')
+                        if value:
+                            return str(value)
+
             # 根据平台提取对应的user_id字段(注意:抖音的uid_tt是加密字符串,不使用)
             # Channels: try localStorage finder_username first
             if platform == 'channels' and isinstance(cookie_data, dict):
@@ -477,6 +494,17 @@ class CookieManager:
             uid = self._extract_user_id_from_cookie(platform, cookie_data)
             if uid:
                 info["user_id"] = uid
+
+            # 微博：user_info.uid/name/avatar 由浏览器登录写入，优先使用。
+            if platform == "weibo" and isinstance(cookie_data, dict):
+                weibo_user_info = cookie_data.get("user_info") or {}
+                if isinstance(weibo_user_info, dict):
+                    if not info["user_id"] and weibo_user_info.get("uid"):
+                        info["user_id"] = str(weibo_user_info["uid"])
+                    if weibo_user_info.get("name"):
+                        info["name"] = str(weibo_user_info["name"])
+                    if weibo_user_info.get("avatar"):
+                        info["avatar"] = str(weibo_user_info["avatar"])
 
             # 常见结构：user_info、token_info、platform_tokens
             user_info = {}
@@ -1088,6 +1116,42 @@ class CookieManager:
             row = cursor.fetchone()
         return dict(row) if row else None
 
+    def extract_platform_identity(self, account_id: str) -> Optional[str]:
+        """从该账号自己的 cookie 文件里解析平台原始显示名（用于「还原账号名」）。
+
+        只读取本账号的 cookie 文件，不跨账号借用资料；取不到时返回 None。
+        """
+        try:
+            row = self.get_account_by_id(account_id)
+        except Exception:
+            row = None
+        if not row:
+            return None
+        cookie_file = row.get("cookie_file")
+        platform = row.get("platform")
+        if not cookie_file or not platform:
+            return None
+        try:
+            payload = self._read_cookie_file(cookie_file)
+        except Exception as e:
+            logger.warning(f"[CookieManager] 读取 cookie 文件失败，无法还原账号名 {account_id}: {e}")
+            return None
+        if not payload:
+            return None
+        try:
+            info = self._extract_user_info_from_cookie(platform, payload)
+        except Exception as e:
+            logger.warning(f"[CookieManager] 解析平台身份失败 {account_id}: {e}")
+            return None
+        name = info.get("name") if isinstance(info, dict) else None
+        name = str(name).strip() if name else ""
+        if not name:
+            return None
+        # 与账号 ID 同名的占位值不算真实显示名
+        if name == str(account_id) or name == str(row.get("user_id") or ""):
+            return None
+        return name
+
     def update_account(self, account_id: str, *, name: Optional[str] = None, platform_code: Optional[int] = None, **kwargs) -> bool:
         updates: List[str] = []
         params: List[Any] = []
@@ -1108,8 +1172,12 @@ class CookieManager:
             updates.append("original_name = ?")
             params.append(kwargs["original_name"])
         if "note" in kwargs:
+            note_value = kwargs["note"]
+            # 备注留空时落库 "-"（与 add_account 的默认值一致），保证「备注」列为空而不是隐藏账号名
+            if isinstance(note_value, str):
+                note_value = note_value.strip() or "-"
             updates.append("note = ?")
-            params.append(kwargs["note"])
+            params.append(note_value)
         if "user_id" in kwargs:
             updates.append("user_id = ?")
             params.append(kwargs["user_id"])

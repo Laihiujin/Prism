@@ -64,7 +64,7 @@ const PROVIDER_OPTIONS = [
 
 export function HermesProviderCard() {
   const { toast } = useToast()
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(true)
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [modelSearch, setModelSearch] = useState("")
   const [form, setForm] = useState<HermesFormState>(DEFAULT_FORM)
@@ -97,7 +97,7 @@ export function HermesProviderCard() {
           provider: data.provider || "custom",
           model: data.model || "",
           baseUrl: data.base_url || "",
-          apiKey: data.api_key || "",
+          apiKey: "",
           maxTurns: String(data.max_turns || 12),
         })
       } else {
@@ -216,7 +216,7 @@ export function HermesProviderCard() {
       await hydrate()
       toast({
         title: "模型配置已保存",
-        description: "系统页已经恢复独立的模型提供商配置入口。",
+        description: "留空不会替换同一提供商地址的已保存密钥。使用既有共用模型时，填写新密钥可同步给已接入的 Hermes Bot。",
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -311,7 +311,7 @@ export function HermesProviderCard() {
           >
             <div className="min-w-0 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="text-sm font-medium text-foreground">大语言模型配置</div>
+                <div className="text-sm font-medium text-foreground">Hermes 模型与 API 密钥</div>
                 <Badge
                   variant="outline"
                   className={savedConfig ? "border-border/80 bg-black text-foreground" : "border-border/70 bg-card text-muted-foreground"}
@@ -415,7 +415,7 @@ export function HermesProviderCard() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="hermes-api-key">API Key</Label>
+                <Label htmlFor="hermes-api-key">API 密钥（输入新密钥以替换）</Label>
                 <Input
                   id="hermes-api-key"
                   type="password"

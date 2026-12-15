@@ -8,9 +8,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from fastapi_app.core.logger import logger
+from fastapi_app.core.config import settings
 from fastapi_app.core.timezone_utils import now_beijing_iso
 
-DB_PATH = Path(__file__).parent.parent.parent / "db" / "task_queue.db"
+DB_PATH = Path(settings.DATA_DIR) / "db" / "task_queue.db"  # 跟随当前工作区
 
 class ManualTaskManager:
     """人工任务管理器"""

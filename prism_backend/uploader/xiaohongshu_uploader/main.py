@@ -10,6 +10,17 @@ from utils.base_social_media import set_init_script, HEADLESS_FLAG
 from myUtils.browser_context import build_context_options, launch_optional_browser
 from myUtils.close_guide import try_close_guide
 from utils.log import xiaohongshu_logger
+import time
+# 与 main_refactored 共用同一套上限/校验/精确按钮文案，避免两份实现再次分叉
+from uploader.xiaohongshu_uploader.main_refactored import (
+    XHS_PUBLISH_BUTTON_TEXT_RE,
+    XHS_PUBLISH_MAX_SECONDS,
+    XHS_SCHEDULED_BUTTON_TEXT_RE,
+    XHS_UPLOAD_MAX_SECONDS,
+    XiaohongshuPublishTimeout,
+    validate_xhs_meta,
+    wait_xhs_video_upload_complete,
+)
 
 XHS_TOUR_CONTAINERS = [
     ".semi-modal",
@@ -203,7 +214,6 @@ def _resolve_public_ip(host: str, timeout: float = 8.0) -> str:
 def _build_xhs_browser_args() -> list[str]:
     """返回直连的浏览器 args：无代理 + 禁 QUIC + （检测到 fake-IP 时）host-resolver 直连真实 IP。"""
     args = [
-        "--no-sandbox", "--disable-setuid-sandbox",
         "--disable-blink-features=AutomationControlled",
         "--no-proxy-server", "--proxy-bypass-list=*",
         "--disable-quic",
@@ -239,6 +249,9 @@ def _derive_xhs_user_id(account_file: str) -> str:
     return head.split("_", 1)[-1] if "_" in head else head
 
 
+XHS_LEGACY_VIEWPORT = {"width": 1280, "height": 720}
+
+
 def _apply_fingerprint_ua(account_file: str, context_opts: dict) -> None:
     """给 context 应用账号指纹 UA（不注入指纹 init script——实测会触发该域连接被拒）。"""
     try:
@@ -255,7 +268,8 @@ def _apply_fingerprint_ua(account_file: str, context_opts: dict) -> None:
 
 
 class XiaoHongShuVideo(object):
-    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, thumbnail_path=None, proxy=None):
+    def __init__(self, title, file_path, tags, publish_date: datetime, account_file, thumbnail_path=None, proxy=None,
+                 desc: str = "", preview_only: bool = False, declare_original: bool = False):
         self.title = title  # 视频标题
         self.file_path = file_path
         self.tags = tags
@@ -265,6 +279,22 @@ class XiaoHongShuVideo(object):
         self.local_executable_path = LOCAL_CHROME_PATH
         self.thumbnail_path = thumbnail_path
         self.proxy = proxy
+        self.desc = desc or ""
+        self.preview_only = bool(preview_only)
+        self.declare_original = bool(declare_original)
+        self.preview_result = None
+        self._meta_helper = None
+
+    def meta_helper(self):
+        """复用 main_refactored 里已实测验证的填表/话题/封面/预览回读逻辑；浏览器启动（代理、直连、指纹）仍走本文件。"""
+        if self._meta_helper is None:
+            from uploader.xiaohongshu_uploader.main_refactored import XiaoHongShuVideo as _VerifiedVideo
+            self._meta_helper = _VerifiedVideo(
+                self.title, self.file_path, list(self.tags or []), 0, self.account_file,
+                thumbnail_path=self.thumbnail_path, desc=self.desc,
+                preview_only=self.preview_only, declare_original=self.declare_original,
+            )
+        return self._meta_helper
 
     async def set_schedule_time_xiaohongshu(self, page, publish_date):
         print("  [-] 正在设置定时发布时间...")
@@ -298,6 +328,8 @@ class XiaoHongShuVideo(object):
         await page.locator('div.progress-div [class^="upload-btn-input"]').set_input_files(self.file_path)
 
     async def upload(self, playwright: Playwright) -> None:
+        # 超限（标题>20 / 话题>10）在开浏览器前直接报错，不再静默截断
+        validate_xhs_meta(self.title, self.tags or [], self.desc)
         # 使用 Chromium 浏览器启动一个浏览器实例
         launch_kwargs = {
             "headless": HEADLESS_FLAG
@@ -314,8 +346,10 @@ class XiaoHongShuVideo(object):
 
         browser = await launch_optional_browser(playwright, platform="xiaohongshu", **launch_kwargs)
         # 创建一个浏览器上下文，使用指定的 cookie 文件
+        # 窗口尺寸与 main_refactored（预览工具，new_context 不传 viewport → Playwright 默认 1280x720）保持一致；
+        # UA 来自账号设备指纹（device_fingerprint_manager），属于账号指纹，保持不变
         ctx_opts = build_context_options(
-            viewport={"width": 1600, "height": 900},
+            viewport=dict(XHS_LEGACY_VIEWPORT),
             storage_state=f"{self.account_file}"
         )
         # 应用账号指纹 UA（不注入指纹 init script，避免触发该域连接被拒）
@@ -325,6 +359,8 @@ class XiaoHongShuVideo(object):
 
         # 创建一个新的页面
         page = await context.new_page()
+        helper = self.meta_helper()
+        blocked_requests = await helper.install_preview_publish_guard(page) if self.preview_only else []
         # 访问指定的 URL（用 domcontentloaded，避免 CDN 子域 fake-IP 导致 load 卡死）
         await page.goto("https://creator.xiaohongshu.com/publish/publish?from=homepage&target=video", wait_until="domcontentloaded")
         await dismiss_xhs_tour(page)
@@ -335,159 +371,24 @@ class XiaoHongShuVideo(object):
         # 点击 "上传视频" 按钮
         await page.locator("div[class^='upload-content'] input[class='upload-input']").set_input_files(self.file_path)
 
-        # 等待页面跳转到指定的 URL 2025.01.08修改在原有基础上兼容两种页面
-        # 健壮的上传成功检测：兼容多种上传成功标识（文案关键词 + stage 组件 + 标题框出现兜底）
-        _UPLOAD_SUCCESS_KEYWORDS = ('上传成功', '分辨率', '重新上传', '编辑封面', '已上传', '已选择', '100%')
-        while True:
-            try:
-                # 等待upload-input元素出现
-                upload_input = await page.wait_for_selector('input.upload-input', timeout=3000)
-                # 获取下一个兄弟元素
-                preview_new = await upload_input.query_selector(
-                    'xpath=following-sibling::div[contains(@class, "preview-new")]')
-                if preview_new:
-                    # 第一步：读取整个预览区文本，命中任意关键词即视为上传成功
-                    all_text = await preview_new.inner_text()
-                    upload_success = any(kw in all_text for kw in _UPLOAD_SUCCESS_KEYWORDS)
+        # 严格判定上传完成（检测为xx视频 / 上传成功 / 100%），有总时长上限；超时/失败时关闭浏览器再抛错
+        helper.upload_status_log = []
+        try:
+            await wait_xhs_video_upload_complete(page, XHS_UPLOAD_MAX_SECONDS, helper.upload_status_log)
+        except Exception:
+            await context.close()
+            await browser.close()
+            raise
 
-                    # 第二步：旧结构兜底——检查 stage 组件文本
-                    if not upload_success:
-                        stage_elements = await preview_new.query_selector_all('div.stage')
-                        for stage in stage_elements:
-                            text_content = await page.evaluate('(element) => element.textContent', stage)
-                            if '上传成功' in text_content or '分辨率' in text_content:
-                                upload_success = True
-                                break
-
-                    if upload_success:
-                        xiaohongshu_logger.info("[+] 检测到上传成功标识!")
-                        break  # 成功检测到上传成功后跳出循环
-
-                    xiaohongshu_logger.info(
-                        f"  [-] 未找到上传成功标识，继续等待... 当前预览区: {all_text.strip()[:60]!r}"
-                    )
-                    await asyncio.sleep(2)
-                else:
-                    # 兜底：标题框出现即视为上传完成并进入编辑态
-                    title_container = page.locator('input[placeholder*="填写标题"]')
-                    if await title_container.count() > 0 and await title_container.is_visible():
-                        xiaohongshu_logger.info("[+] 未看到预览区，但标题框已出现，继续")
-                        break
-                    print("  [-] 未找到预览元素，继续等待...")
-                    await asyncio.sleep(1)
-            except Exception as e:
-                print(f"  [-] 检测过程出错: {str(e)}，重新尝试...")
-                await asyncio.sleep(0.5)  # 等待0.5秒后重新尝试
-
-        # 填充标题和话题
-        # 检查是否存在包含输入框的元素
-        # 这里为了避免页面变化，故使用相对位置定位：作品标题父级右侧第一个元素的input子元素
+        # 标题 / 正文（逐字，含就地话题）/ 额外话题：复用 main_refactored 已验证的实现
         await asyncio.sleep(1)
-        xiaohongshu_logger.info(f'  [-] 正在填充标题和话题...')
-
-        # 尝试多种标题输入框定位方式
-        title_filled = False
-        title_selectors = [
-            'div.plugin.title-container input.d-text',
-            'input[placeholder*="填写标题"]',
-            'input[placeholder*="请输入标题"]',
-            '.title-container input',
-            '.c-input_inner',
-        ]
-
-        for selector in title_selectors:
-            try:
-                title_container = page.locator(selector).first
-                if await title_container.count() > 0 and await title_container.is_visible():
-                    await title_container.fill(self.title[:30])
-                    xiaohongshu_logger.info(f'  [+] 使用选择器 {selector} 成功填充标题')
-                    title_filled = True
-                    break
-            except Exception as e:
-                xiaohongshu_logger.debug(f'  [-] 选择器 {selector} 失败: {str(e)}')
-                continue
-
-        if not title_filled:
-            xiaohongshu_logger.warning('  [-] 所有标题选择器失败，尝试备用方案')
-            try:
-                titlecontainer = page.locator(".notranslate").first
-                await titlecontainer.click()
-                await page.keyboard.press("Control+KeyA")
-                await page.keyboard.press("Delete")
-                await page.keyboard.type(self.title[:30])
-                await page.keyboard.press("Enter")
-                xiaohongshu_logger.info('  [+] 使用备用方案成功填充标题')
-            except Exception as e:
-                xiaohongshu_logger.error(f'  [-] 标题填充完全失败: {str(e)}')
-
-        # 填写内容和标签 - 尝试多种定位方式
-        await asyncio.sleep(1)
-        content_filled = False
-        content_selectors = [
-            ".ql-editor",
-            "div[contenteditable='true']",
-            ".publish-editor .ql-editor",
-            "div.ql-container .ql-editor",
-            "[data-placeholder]",
-        ]
-
-        for selector in content_selectors:
-            try:
-                content_box = page.locator(selector).first
-                if await content_box.count() > 0 and await content_box.is_visible():
-                    # 点击激活编辑器
-                    await content_box.click()
-                    await asyncio.sleep(0.3)
-
-                    # 填写标签 - 小红书标签流程：
-                    # 1. 输入 #标签 → 触发 API 获取推荐
-                    # 2. 等待下拉列表出现 (.suggestion)
-                    # 3. 按 Enter 选中 → 转换为 <a class="tiptap-topic">
-                    for index, tag in enumerate(self.tags, start=1):
-                        xiaohongshu_logger.info(f'  [-] 正在添加标签 {index}/{len(self.tags)}: #{tag}')
-
-                        # 输入标签
-                        await page.type(selector, "#" + tag)
-                        await asyncio.sleep(0.3)
-
-                        # 等待下拉列表出现（小红书会请求 API 获取推荐标签）
-                        try:
-                            # 等待建议列表出现
-                            await page.wait_for_selector('.suggestion, [class*="suggestion"], [data-decoration-id]', timeout=2000, state='visible')
-                            await asyncio.sleep(0.2)
-                            xiaohongshu_logger.debug(f'  [+] 标签 #{tag} 的推荐列表已出现')
-                        except Exception as e:
-                            xiaohongshu_logger.warning(f'  [!] 标签 #{tag} 未找到推荐列表，直接确认: {str(e)[:50]}')
-
-                        # 按 Enter 选择第一个推荐项（将 <span class="suggestion"> 转换为 <a class="tiptap-topic">）
-                        await page.press(selector, "Enter")
-                        await asyncio.sleep(0.3)
-
-                        # 话题后补一个空格分隔（对齐抖音发布 skill：一次性输入完整 #关键词 后按空格确认，
-                        # 避免多个话题/正文粘连成「#话题1#话题2」）。Enter 已把 #tag 转成话题链接，
-                        # 这里再补一个 space 把话题彼此、以及话题与后续正文隔开。
-                        await page.keyboard.press("Space")
-                        await asyncio.sleep(0.1)
-
-                        # 验证标签是否成功转换为链接
-                        try:
-                            topic_link = await page.locator('a.tiptap-topic').count()
-                            if topic_link >= index:
-                                xiaohongshu_logger.success(f'  [✓] 标签 #{tag} 已成功转换为话题链接')
-                            else:
-                                xiaohongshu_logger.warning(f'  [!] 标签 #{tag} 可能未正确转换')
-                        except Exception:
-                            pass
-
-                    xiaohongshu_logger.info(f'  [+] 使用选择器 {selector} 成功添加{len(self.tags)}个话题')
-                    content_filled = True
-                    break
-            except Exception as e:
-                xiaohongshu_logger.debug(f'  [-] 内容选择器 {selector} 失败: {str(e)}')
-                continue
-
-        if not content_filled:
-            xiaohongshu_logger.error('  [-] 所有内容选择器失败，标签未能添加')
+        xiaohongshu_logger.info('  [-] 正在填充标题、正文和话题...')
+        try:
+            await helper.fill_meta(page)
+        except Exception:
+            await context.close()
+            await browser.close()
+            raise
 
         # while True:
         #     # 判断重新上传按钮是否存在，如果不存在，代表视频正在上传，则等待
@@ -508,8 +409,13 @@ class XiaoHongShuVideo(object):
         #         xiaohongshu_logger.info("  [-] 正在上传视频中...")
         #         await asyncio.sleep(2)
         
-        # 上传视频封面
-        await self.set_thumbnail(page, self.thumbnail_path)
+        # 上传视频封面（小红书结构：编辑封面 → 上传封面 → 确定，并核对已替换）
+        try:
+            await self.set_thumbnail(page, self.thumbnail_path)
+        except Exception:
+            await context.close()
+            await browser.close()
+            raise
 
         # 更换可见元素
         # await self.set_location(page, "青岛市")
@@ -522,6 +428,24 @@ class XiaoHongShuVideo(object):
         #     if 'semi-switch-checked' not in await page.eval_on_selector(third_part_element, 'div => div.className'):
         #         await page.locator(third_part_element).locator('input.semi-switch-native-control').click()
 
+        original_status = await helper.check_original_declaration(page) if self.declare_original else None
+
+        if self.preview_only:
+            # 预览：截图 + 回读后直接退出，下面的发布按钮逻辑永远不会执行
+            try:
+                self.preview_result = await helper.collect_preview(
+                    page,
+                    expected={"title": self.title, "desc": self.desc, "tags": list(self.tags or []),
+                              "thumbnail": self.thumbnail_path or "", "declare_original": self.declare_original,
+                              "entry": "legacy uploader.xiaohongshu_uploader.main"},
+                    blocked_requests=blocked_requests,
+                    original_status=original_status,
+                )
+            finally:
+                await context.close()
+                await browser.close()
+            return
+
         if self.publish_date != 0:
             await self.set_schedule_time_xiaohongshu(page, self.publish_date)
 
@@ -531,25 +455,19 @@ class XiaoHongShuVideo(object):
 
         # 尝试多种发布按钮定位方式
         publish_clicked = False
-        if self.publish_date != 0:
-            publish_button_selectors = [
-                'button:has-text("定时发布")',
-                'button.publish-btn:has-text("定时发布")',
-                '.publish-footer button:has-text("定时发布")',
-                'button[type="button"]:has-text("定时发布")',
-            ]
-        else:
-            publish_button_selectors = [
-                'button:has-text("发布")',
-                'button.publish-btn:has-text("发布")',
-                '.publish-footer button:has-text("发布")',
-                'button[type="button"]:has-text("发布")',
-                '.footer-btn button:has-text("发布")',
-            ]
+        # 精确匹配按钮文案：has-text 是子串匹配，"发布" 会误命中 "定时发布" 等按钮
+        button_text_re = XHS_SCHEDULED_BUTTON_TEXT_RE if self.publish_date != 0 else XHS_PUBLISH_BUTTON_TEXT_RE
+        publish_button_selectors = [
+            'button.publish-btn',
+            '.publish-footer button',
+            '.footer-btn button',
+            'button[type="button"]',
+            'button',
+        ]
 
         for selector in publish_button_selectors:
             try:
-                publish_btn = page.locator(selector).first
+                publish_btn = page.locator(selector).filter(has_text=button_text_re).first
                 if await publish_btn.count() > 0 and await publish_btn.is_visible():
                     # 检查按钮是否可点击（未被禁用）
                     is_disabled = await publish_btn.is_disabled()
@@ -568,8 +486,12 @@ class XiaoHongShuVideo(object):
         if not publish_clicked:
             xiaohongshu_logger.error('  [-] 所有发布按钮选择器失败，尝试截图保存当前页面状态')
             await page.screenshot(path='logs/xhs_publish_fail.png', full_page=True)
+            await context.close()
+            await browser.close()
+            raise RuntimeError("小红书未找到可点击的「发布」按钮，已停止（截图 logs/xhs_publish_fail.png）")
 
-        # 等待发布成功跳转
+        # 等待发布成功跳转（有总时长上限，不再无限等待）
+        _publish_started = time.monotonic()
         while True:
             try:
                 await page.wait_for_url(
@@ -578,7 +500,18 @@ class XiaoHongShuVideo(object):
                 )  # 如果自动跳转到作品页面，则代表发布成功
                 xiaohongshu_logger.success("  [-]视频发布成功")
                 break
-            except:
+            except Exception:
+                if time.monotonic() - _publish_started > XHS_PUBLISH_MAX_SECONDS:
+                    try:
+                        await page.screenshot(path='logs/xhs_publish_timeout.png', full_page=True)
+                    except Exception:
+                        pass
+                    await context.close()
+                    await browser.close()
+                    raise XiaohongshuPublishTimeout(
+                        f"小红书点击「发布」后 {XHS_PUBLISH_MAX_SECONDS} 秒仍未进入发布成功页，已停止等待。"
+                        "请先到创作中心确认是否已发出，避免重复发布（截图 logs/xhs_publish_timeout.png）"
+                    )
                 xiaohongshu_logger.info("  [-] 等待发布完成中...")
                 await asyncio.sleep(0.5)
 
@@ -590,19 +523,9 @@ class XiaoHongShuVideo(object):
         await browser.close()
 
     async def set_thumbnail(self, page: Page, thumbnail_path: str):
+        """小红书封面：编辑封面 → 上传封面 → 确定，并核对封面区已替换（原实现是抖音的选择器，在小红书上必失败）。"""
         if thumbnail_path:
-            await page.click('text="选择封面"')
-            await page.wait_for_selector("div.semi-modal-content:visible")
-            await page.click('text="设置竖封面"')
-            await page.wait_for_timeout(1000)  # 减少延迟：2秒 → 1秒
-            # 定位到上传区域并点击
-            await page.locator("div[class^='semi-upload upload'] >> input.semi-upload-hidden-input").set_input_files(thumbnail_path)
-            await page.wait_for_timeout(1000)  # 减少延迟：2秒 → 1秒
-            await page.locator("div[class^='extractFooter'] button:visible:has-text('完成')").click()
-            # finish_confirm_element = page.locator("div[class^='confirmBtn'] >> div:has-text('完成')")
-            # if await finish_confirm_element.count():
-            #     await finish_confirm_element.click()
-            # await page.locator("div[class^='footer'] button:has-text('完成')").click()
+            await self.meta_helper().set_thumbnail(page, thumbnail_path)
 
     async def set_location(self, page: Page, location: str = "青岛市"):
         print(f"开始设置位置: {location}")

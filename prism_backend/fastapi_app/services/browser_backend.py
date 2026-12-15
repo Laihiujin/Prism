@@ -12,9 +12,22 @@ BrowserBackend 薄适配层（Browser Identity / Fingerprint / Profile 层）。
 
 固定链路：Account → Persona Profile → Fingerprint → Sticky Proxy → Patchright → Platform Adapter
 """
+import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 from loguru import logger
+
+PERSONA_ENGINES = ("patchright", "camoufox")
+
+
+def default_persona_engine(platform: Optional[str]) -> str:
+    """新建 Persona profile 用的引擎：平台默认（PERSONA_ENGINE_BY_PLATFORM）优先，否则全局默认。"""
+    from fastapi_app.core.config import settings
+
+    by_platform = settings.PERSONA_ENGINE_BY_PLATFORM or {}
+    engine = by_platform.get(str(platform or "").lower()) or settings.PERSONA_DEFAULT_ENGINE
+    return engine if engine in PERSONA_ENGINES else "patchright"
 
 
 @dataclass
@@ -103,34 +116,51 @@ class PatchrightBackend(BrowserBackend):
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id)
         return str(Path(self.profile_root) / safe)
 
-    def _resolve_local_browser(self) -> Optional[Any]:
+    @staticmethod
+    def _account_platform(account_id: str) -> Optional[str]:
+        try:
+            from myUtils.cookie_manager import cookie_manager
+
+            binding = cookie_manager.get_account_binding(account_id) or {}
+            return binding.get("platform")
+        except Exception:
+            return None
+
+    def _resolve_local_browser(self, platform: Optional[str] = None, creator_center: bool = False) -> Optional[Any]:
+        """只允许项目内嵌浏览器组件；本机系统浏览器一律不使用。
+
+        creator_center=True 时走「统一创作者中心浏览器」偏好（默认 firefox），
+        不再按平台发布偏好解析，也不再硬编码 chromium。
         """
-        检测本机已安装的主流浏览器（进程内缓存，成功检测后不再重复扫描）。
-        返回 dict: {name, kind, path}；kind='chromium' 用 pw.chromium，'firefox' 用 pw.firefox。
-        找不到返回 None（不抛异常，由调用方给出清晰报错）。
-        """
-        cached = getattr(self, "_detected_browser", None)
-        if cached is not None:
-            from pathlib import Path
-            if Path(cached["path"]).is_file():
-                return cached
-            logger.warning(f"[PatchrightBackend] 缓存浏览器已失效，重新扫描: {cached['path']}")
-            self._detected_browser = None
+        from tools import project_browsers
 
         try:
-            from utils.chrome_detector import detect_browser
-
-            info = detect_browser()
-        except Exception as e:
-            logger.warning(f"[PatchrightBackend] 浏览器检测失败: {e}")
+            if creator_center:
+                entry = project_browsers.resolve_for_creator_center()
+            else:
+                # 发布 / 账号浏览器走平台偏好，不把引擎钉死成 chromium。
+                entry = project_browsers.resolve_for_platform(platform)
+        except RuntimeError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if not entry:
             return None
+        logger.info(f"[PatchrightBackend] 使用项目内浏览器: {entry['name']} -> {entry['executablePath']}")
+        return {"name": entry["name"], "kind": entry["kind"], "path": entry["executablePath"]}
 
-        if info is None:
-            return None
-        result = {"name": info.name, "kind": info.kind, "path": info.path}
-        self._detected_browser = result
-        logger.info(f"[PatchrightBackend] 使用本机浏览器: {info.name} -> {info.path}")
-        return result
+    @staticmethod
+    def _describe_profile_lock(user_data_dir: str) -> str:
+        """启动失败后读该 profile 的锁，好让错误信息说清「被谁占用」。"""
+        try:
+            import os
+            from pathlib import Path
+
+            lock = Path(user_data_dir) / "SingletonLock"
+            if not lock.is_symlink():
+                return ""
+            target = os.readlink(lock)
+        except (OSError, ValueError):
+            return ""
+        return f"SingletonLock -> {target}"
 
     async def start(
         self,
@@ -138,6 +168,7 @@ class PatchrightBackend(BrowserBackend):
         profile: Optional[Dict[str, Any]] = None,
         proxy: Optional[Dict[str, Any]] = None,
         headless: bool = True,
+        creator_center: bool = False,
         **kwargs,
     ) -> BrowserSession:
         from utils.automation_provider import async_playwright
@@ -158,26 +189,68 @@ class PatchrightBackend(BrowserBackend):
 
         # 引擎选择：调用方显式传入 executable_path 时按其类型，否则检测本机浏览器
         engine = "chromium"
+        browser = None
         if "executable_path" not in launch_kwargs:
-            browser = self._resolve_local_browser()
+            browser = self._resolve_local_browser(self._account_platform(account_id), creator_center=creator_center)
             if browser is None:
                 raise RuntimeError(
-                    "未检测到本机浏览器（Google Chrome / Microsoft Edge / Firefox / "
-                    "Brave / Opera / Vivaldi / Arc / Chromium）。\n"
-                    "请安装任一主流浏览器后重试，或设置 LOCAL_CHROME_PATH / "
-                    "LOCAL_FIREFOX_PATH 环境变量指向已安装的浏览器。"
+                    "没有可用的项目内嵌浏览器组件（本项目禁止使用本机安装的浏览器）。"
+                    "请在 设置 → 浏览器管理 或 开发者工具 下载 Chromium / Firefox 组件。"
                 )
             launch_kwargs["executable_path"] = browser["path"]
             engine = browser["kind"]
 
-        pw = await async_playwright().start()
+        if engine == "chromium":
+            # 容器重建后 hostname 变了，持久卷上的 SingletonLock 会被 Chrome 当成
+            # 「另一台电脑上的进程占用」而拒绝启动；只清理能证明已失效的锁。
+            from myUtils.profile_locks import clear_stale_singleton_locks
+
+            clear_stale_singleton_locks(user_data_dir)
+
+        from myUtils.launch_sandbox import (
+            prepare_chromium_launch,
+            with_firefox_sandbox,
+            firefox_sandbox_environment,
+        )
+        if engine == "firefox":
+            launch_kwargs = with_firefox_sandbox(launch_kwargs)
+        else:
+            # 沙箱开关与（root 下的）降权启动统一在这里收口。
+            # root 必须降权：Chromium 检测到 uid 0 且没带 --no-sandbox 会直接拒绝启动，
+            # 之前只对登录用的临时浏览器降权，创作者中心的持久化档案仍以 root 起，
+            # 于是报 "Chromium sandboxing failed"。这里对全部 Chromium 路径生效。
+            launch_kwargs, effective_exe = prepare_chromium_launch(
+                launch_kwargs,
+                executable_path=launch_kwargs.get("executable_path") or "",
+                profile_dir=user_data_dir,
+            )
+            launch_kwargs["executable_path"] = effective_exe
+
+        # Firefox 的启动器层沙箱只能靠环境变量关，且必须在 driver 启动前设置
+        # （driver 会快照进程环境），所以套住 start() 而不是 launch()。
+        with firefox_sandbox_environment() if engine == "firefox" else contextlib.nullcontext():
+            pw = await async_playwright().start()
         browser_api = getattr(pw, engine)  # pw.chromium / pw.firefox
-        context = await browser_api.launch_persistent_context(**launch_kwargs)
+        try:
+            context = await browser_api.launch_persistent_context(**launch_kwargs)
+        except Exception as exc:
+            # Chrome 起不来时只抛 "Target page, context or browser has been closed"，
+            # 真正原因（profile 被占用 / 组件崩溃）在它的 stderr 里。这里补上可诊断的信息，
+            # 不再让调用方看到一个看不出因果的 Playwright 错误。
+            leftover = self._describe_profile_lock(user_data_dir)
+            await pw.stop()
+            detail = f"{type(exc).__name__}: {exc}"
+            if leftover:
+                detail += f"；profile 仍被占用（{leftover}）"
+            raise RuntimeError(
+                f"浏览器启动失败（{browser['name'] if browser else engine}，驱动={engine}，"
+                f"profile={user_data_dir}）：{detail}"
+            ) from exc
         page = context.pages[0] if context.pages else await context.new_page()
 
         logger.info(
-            f"[PatchrightBackend] 启动 {account_id} engine={engine} "
-            f"user_data_dir={user_data_dir} "
+            f"[PatchrightBackend] 启动 {account_id} 浏览器={browser['name'] if browser else engine} "
+            f"驱动={engine} user_data_dir={user_data_dir} "
             f"proxy={'已注入' if proxy else '直连'} locale={profile.get('locale')}"
         )
         session = BrowserSession(
@@ -213,12 +286,12 @@ class PersonaBackend(BrowserBackend):
 
     Prism 不自研指纹/Profile 持久化，全部交给 Persona Studio：
     - account_id ↔ persona_profile_id 一一映射（Prism 账号表维护）
-    - Persona 负责指纹生成、Profile 存储、Cookie/LocalStorage 持久会话、
-      引擎选择（cloak/camoufox/patchright/playwright）、代理注入
-    - Prism 通过 Persona HTTP API attach CDP，再用 patchright connect_over_cdp
-      驱动浏览器执行平台 Adapter（Platform Adapter 无感知）
+    - Persona 负责指纹生成、Profile 存储、Cookie/LocalStorage 持久会话、代理注入
+    - 引擎按 profile 选（Persona profile 的 engine 字段），可随时切换：
+      patchright（Chromium）：Persona attach CDP，Prism 用 patchright connect_over_cdp 驱动；
+      camoufox（Firefox）：Persona 无法 attach，Prism 用该 profile 的目录在本进程启动。
 
-    链路：Account → Persona Profile → Fingerprint → Sticky Proxy → Patchright → Platform Adapter
+    链路：Account → Persona Profile → Fingerprint → Sticky Proxy → 引擎 → Platform Adapter
     """
 
     name = "persona"
@@ -240,10 +313,11 @@ class PersonaBackend(BrowserBackend):
         **kwargs,
     ) -> BrowserSession:
         from fastapi_app.core.config import settings
-        from utils.automation_provider import async_playwright
+        from playwright.async_api import async_playwright
 
         profile = profile or {}
         client = self._client()
+        await client.require_online()
 
         # ── Account ↔ Persona Profile 持久映射 ──
         # 1) 账号表已存 persona_profile_id → 永久复用
@@ -261,11 +335,13 @@ class PersonaBackend(BrowserBackend):
         if not stored_profile_id:
             # 首次：创建 <platform>_<account_id> 便于人工定位
             persona_profile_id = f"{platform}_{account_id}" if platform != account_id else account_id
-            await client.ensure_profile(
+            persona_profile = await client.ensure_profile(
                 persona_profile_id,
                 proxy=proxy if settings.PERSONA_INJECT_PROXY else None,
-                engine=kwargs.get("engine") or settings.PERSONA_DEFAULT_ENGINE,
+                engine=kwargs.get("engine") or default_persona_engine(platform),
                 country=(proxy or {}).get("country"),
+                locale=profile.get("locale") or kwargs.get("locale"),
+                timezone_id=profile.get("timezone_id") or kwargs.get("timezone_id"),
             )
             # 写回账号表（持久化）
             try:
@@ -286,14 +362,18 @@ class PersonaBackend(BrowserBackend):
                 )
             # 存在：如传入代理且与 Persona Profile 当前不一致，同步代理配置（rebind 场景）
             if proxy and settings.PERSONA_INJECT_PROXY:
-                p_proxy = existing.get("proxy") or {}
-                p_server = p_proxy.get("server") if isinstance(p_proxy, dict) else None
-                if p_server != proxy.get("server"):
+                from fastapi_app.services.persona_client import persona_proxy_changed
+                if persona_proxy_changed(existing.get("proxy"), proxy):
                     logger.info(
                         f"[PersonaBackend] 账号 {account_id} rebind 检测到代理变化，"
-                        f"同步 Persona Profile {persona_profile_id}: {p_server} -> {proxy.get('server')}"
+                        f"同步 Persona Profile {persona_profile_id}"
                     )
-                    await client.update_profile(persona_profile_id, proxy=proxy)
+                    existing = await client.update_profile(persona_profile_id, proxy=proxy)
+            persona_profile = existing
+
+        engine = str(persona_profile.get("engine") or default_persona_engine(platform))
+        if engine == "camoufox":
+            return await self._start_camoufox(account_id, persona_profile_id, persona_profile, headless)
 
         # 2. Attach CDP（headless 模式由调用方决定）
         attach = await client.attach(persona_profile_id, headless=headless)
@@ -311,8 +391,7 @@ class PersonaBackend(BrowserBackend):
 
         logger.info(
             f"[PersonaBackend] 启动 {account_id} persona_profile={persona_profile_id} "
-            f"engine={kwargs.get('engine') or settings.PERSONA_DEFAULT_ENGINE} "
-            f"proxy={'已注入' if proxy else '直连'} headless={headless}"
+            f"engine={engine} proxy={'已注入' if proxy else '直连'} headless={headless}"
         )
         return BrowserSession(
             account_id=account_id,
@@ -324,12 +403,41 @@ class PersonaBackend(BrowserBackend):
                 "pw": pw,
                 "persona_profile_id": persona_profile_id,
                 "client": client,
+                "engine": engine,
             },
+        )
+
+    async def _start_camoufox(self, account_id, persona_profile_id, persona_profile, headless) -> BrowserSession:
+        from fastapi_app.services import camoufox_runtime
+
+        pw, context = await camoufox_runtime.launch(persona_profile, headless=headless)
+        page = context.pages[0] if context.pages else await context.new_page()
+        logger.info(
+            f"[PersonaBackend] 启动 {account_id} persona_profile={persona_profile_id} "
+            f"engine=camoufox headless={headless}"
+        )
+        # 没有 client：camoufox 由本进程启动，关闭 context 就结束，不经过 Persona 的 stop。
+        return BrowserSession(
+            account_id=account_id,
+            backend=self.name,
+            context=context,
+            page=page,
+            browser=None,
+            extra={"pw": pw, "persona_profile_id": persona_profile_id, "engine": "camoufox"},
         )
 
     async def stop(self, session: BrowserSession):
         persona_profile_id = session.extra.get("persona_profile_id")
         client = session.extra.get("client")
+        # 先让浏览器正常退出，登录态才会落盘；直接杀进程可能丢掉最后写入的 cookie。
+        browser_closed = False
+        if session.browser is not None:
+            try:
+                cdp = await session.browser.new_browser_cdp_session()
+                await cdp.send("Browser.close")
+                browser_closed = True
+            except Exception as e:
+                logger.warning(f"[PersonaBackend] 正常关闭浏览器失败: {e}")
         await session.close()
         pw = session.extra.pop("pw", None)
         if pw is not None:
@@ -340,6 +448,12 @@ class PersonaBackend(BrowserBackend):
         # 停止 Persona 侧浏览器进程（Profile 数据保留）
         if client is not None and persona_profile_id:
             try:
+                if browser_closed:
+                    for _ in range(10):
+                        profile = await client.get_profile(persona_profile_id)
+                        if not profile or profile.get("status") != "running":
+                            break
+                        await asyncio.sleep(0.5)
                 await client.stop(persona_profile_id)
             except Exception as e:
                 logger.warning(f"[PersonaBackend] persona stop 失败: {e}")

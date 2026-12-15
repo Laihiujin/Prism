@@ -5,12 +5,29 @@ from __future__ import annotations
 from typing import Any, Callable, Dict
 
 from ._base import (
-    ToolSpec, _common_note_params, _common_video_params, check_params,
-    clean_tags, display_name, login_params, parse_schedule, require_note_args,
-    require_video_args, run_main,
+    ToolSpec, _common_note_params, _common_video_params, check_cover_keys, check_params,
+    clean_tags, display_name, login_params, parse_schedule, pick_alias, reject_unknown_params,
+    require_note_args, require_video_args, resolve_declaration, run_main, unified_cover_params,
+    unified_declaration_params,
 )
 
 NAME = "douyin"
+MARKETING_DECLARATION = "内容含营销推广信息"
+# 统一参数：cover_landscape / cover_portrait + declaration / auto_declaration / content_labels / file_id
+UNIFIED_PROPS: Dict[str, Any] = {
+    **unified_cover_params("thumbnail_landscape（横封面 4:3）", "thumbnail_portrait（竖封面 3:4）"),
+    **unified_declaration_params("抖音自主声明原文：内容由AI生成 / 内容为个人观点或见解 / 内容为转载信息 / "
+                                 "内容含营销推广信息 / 虚构演绎，仅供娱乐 / 无需添加自主声明"),
+}
+
+
+def douyin_covers(kwargs: Dict[str, Any], allowed) -> Dict[str, str]:
+    """统一封面参数 → 抖音原生参数。旧参数名仍可用；未知封面参数名直接报错。"""
+    check_cover_keys(kwargs, allowed, NAME)
+    return {
+        "thumbnail_landscape": pick_alias(kwargs, "cover_landscape", "thumbnail_landscape"),
+        "thumbnail_portrait": pick_alias(kwargs, "cover_portrait", "thumbnail_portrait", "thumbnail"),
+    }
 
 
 def _video_params() -> Dict[str, Any]:
@@ -35,6 +52,7 @@ def _video_params() -> Dict[str, Any]:
         "cover_file": {"type": "string", "description": "自定义封面文件路径", "default": ""},
         "preview": {"type": "boolean", "description": "预览模式：跑到发布前停住，绝不真正发布", "default": False},
     })
+    props.update(UNIFIED_PROPS)
     return {"type": "object", "properties": props, "required": ["account_file", "file_path", "title"]}
 
 
@@ -52,31 +70,34 @@ def _note_params() -> Dict[str, Any]:
         "mini_program_type": {"type": "string", "description": "挂载对象类型", "default": ""},
         "cover_file": {"type": "string", "description": "封面图片本地路径（可选）", "default": ""},
         "cover_orientation": {"type": "string", "enum": ["landscape", "portrait"], "description": "封面朝向", "default": "landscape"},
+        **unified_declaration_params("抖音图文自主声明原文与视频相同。图文没有 cover_landscape / cover_portrait，封面用 cover_file。"),
     })
     return {"type": "object", "properties": props, "required": ["account_file", "images", "title"]}
 
 
 def _video_handler() -> Callable[..., Any]:
     async def handler(**kwargs: Any) -> Dict[str, Any]:
+        reject_unknown_params(kwargs, _video_params()["properties"], "publish_video_to_douyin")
         account_file, file_path, title = require_video_args(kwargs)
         tags = clean_tags(kwargs.get("tags"))
         desc = str(kwargs.get("description") or "")
         schedule = parse_schedule(kwargs.get("schedule"))
-        thumbnail = str(kwargs.get("thumbnail") or "")
+        covers = douyin_covers(kwargs, _video_params()["properties"])
+        declaration, declaration_info = resolve_declaration(NAME, kwargs, kwargs.get("declaration"))
         debug = bool(kwargs.get("debug", False))
         headless = bool(kwargs.get("headless", True))
 
         from uploader.douyin_uploader.main_refactored import DOUYIN_PUBLISH_STRATEGY_SCHEDULED, DouYinVideo
         app = DouYinVideo(
             title, file_path, tags, schedule, account_file,
-            thumbnail_landscape_path=(str(kwargs["thumbnail_landscape"]) if kwargs.get("thumbnail_landscape") else None),
-            thumbnail_portrait_path=(str(kwargs.get("thumbnail_portrait") or thumbnail) if (kwargs.get("thumbnail_portrait") or thumbnail) else None),
+            thumbnail_landscape_path=covers["thumbnail_landscape"] or None,
+            thumbnail_portrait_path=covers["thumbnail_portrait"] or None,
             productLink=str(kwargs.get("product_link") or ""),
             productTitle=str(kwargs.get("product_title") or ""),
             desc=desc,
             publish_strategy=DOUYIN_PUBLISH_STRATEGY_SCHEDULED if schedule else "immediate",
             debug=debug, headless=headless,
-            declaration=(kwargs.get("declaration") or None),
+            declaration=declaration,
             random_cover=bool(kwargs.get("random_cover", False)),
             miniprogramLink=str(kwargs.get("mini_program_link") or ""),
             miniprogramTitle=str(kwargs.get("mini_program_title") or ""),
@@ -91,42 +112,136 @@ def _video_handler() -> Callable[..., Any]:
             miniProgram=({"name": kwargs.get("mini_program_name"), "type": kwargs.get("mini_program_type")} if kwargs.get("mini_program_name") else None),
         )
         await run_main(app)
-        return {"success": True, "platform": NAME, "kind": "video", "message": f"{display_name(NAME)} 视频发布成功"}
+        preview = bool(kwargs.get("preview", False))
+        return {"success": True, "platform": NAME, "kind": "video", "preview_only": preview, "published": not preview,
+                "platform_readback": "not_performed",
+                "message": "抖音预览结束，已停在「发布」前，未发布" if preview else f"{display_name(NAME)} 视频发布流程结束（success 不是平台回读，请读回核对）",
+                "covers": covers, "declaration": declaration, "declaration_source": declaration_info}
 
     return handler
 
 
-def _note_handler() -> Callable[..., Any]:
-    async def handler(**kwargs: Any) -> Dict[str, Any]:
-        account_file, title, images = require_note_args(kwargs)
-        body = str(kwargs.get("note") or "")
-        tags = clean_tags(kwargs.get("tags"))
-        schedule = parse_schedule(kwargs.get("schedule"))
-        debug = bool(kwargs.get("debug", False))
-        headless = bool(kwargs.get("headless", True))
+def _draft_params() -> Dict[str, Any]:
+    params = _video_params()
+    props = {key: value for key, value in params["properties"].items() if key not in ("preview", "schedule")}
+    props["marketing_declaration"] = {"type": "boolean", "description": "声明内容含营销推广信息（等于 declaration=内容含营销推广信息）", "default": False}
+    props["paid_price"] = {"type": "number", "description": "付费视频售价（元）；发布后不可改。协议需用户本人在页面勾选", "default": 0}
+    props["paid_title"] = {"type": "string", "description": "付费视频商品标题（最多 28 字）", "default": ""}
+    props["paid_free_trial"] = {"type": "boolean", "description": "付费视频是否有试看", "default": False}
+    return {"type": "object", "properties": props, "required": ["account_file", "file_path", "title"]}
 
-        from uploader.douyin_uploader.main_refactored import DOUYIN_PUBLISH_STRATEGY_SCHEDULED, DouYinNote
-        app = DouYinNote(
-            images, body, tags, schedule, account_file, title=title,
-            publish_strategy=DOUYIN_PUBLISH_STRATEGY_SCHEDULED if schedule else "immediate",
-            debug=debug, headless=headless,
-            bgm=str(kwargs.get("bgm") or ""),
-            declaration=(kwargs.get("declaration") or None),
+
+def _draft_handler() -> Callable[..., Any]:
+    async def handler(**kwargs: Any) -> Dict[str, Any]:
+        reject_unknown_params(kwargs, _draft_params()["properties"], "save_draft_to_douyin")
+        account_file, file_path, title = require_video_args(kwargs)
+        explicit = str(kwargs.get("declaration") or "").strip()
+        if kwargs.get("marketing_declaration"):
+            if explicit and explicit != MARKETING_DECLARATION:
+                raise ValueError("自主声明只能选一项，marketing_declaration 与 declaration 冲突")
+            explicit = MARKETING_DECLARATION
+        declaration, declaration_info = resolve_declaration(NAME, kwargs, explicit)
+        covers = douyin_covers(kwargs, _draft_params()["properties"])
+        if kwargs.get("product_link") and not kwargs.get("product_title"):
+            raise ValueError("商品链接需同时提供 product_title")
+        from uploader.douyin_uploader.main_refactored import DouYinVideo
+        app = DouYinVideo(
+            title, file_path, clean_tags(kwargs.get("tags")), 0, account_file,
+            thumbnail_landscape_path=covers["thumbnail_landscape"] or None,
+            thumbnail_portrait_path=covers["thumbnail_portrait"] or None,
+            productLink=str(kwargs.get("product_link") or ""),
+            productTitle=str(kwargs.get("product_title") or ""),
+            desc=str(kwargs.get("description") or ""),
+            headless=bool(kwargs.get("headless", True)),
+            declaration=declaration,
             location=str(kwargs.get("location") or ""),
-            collection=(kwargs.get("collection") or None),
-            who_can_see=str(kwargs.get("who_can_see") or None),
-            save_permission=str(kwargs.get("save_permission") or None),
-            hotspot=str(kwargs.get("hotspot") or None),
-            mini_program=(
-                {"name": kwargs.get("mini_program_name"), "type": kwargs.get("mini_program_type")}
-                if kwargs.get("mini_program_name")
-                else None
-            ),
-            cover_file=str(kwargs.get("cover_file") or ""),
-            cover_orientation=str(kwargs.get("cover_orientation") or "landscape"),
+            who_can_see=str(kwargs.get("who_can_see") or ""),
+            save_permission=str(kwargs.get("save_permission") or ""),
+            hotspot=str(kwargs.get("hotspot") or ""),
+            collection=str(kwargs.get("collection") or ""),
+            save_draft=True,
+            paid_video=({"price": kwargs["paid_price"], "title": kwargs.get("paid_title"), "free_trial": bool(kwargs.get("paid_free_trial"))} if kwargs.get("paid_price") else None),
         )
         await run_main(app)
-        return {"success": True, "platform": NAME, "kind": "note", "message": "抖音 图文/笔记发布成功"}
+        result = app.draft_result or {"success": False, "platform": NAME, "published": False, "message": "未确认草稿已保存"}
+        result["declaration"] = declaration
+        result["declaration_source"] = declaration_info
+        return result
+
+    return handler
+
+
+def _build_douyin_note_app(kwargs: Dict[str, Any], *, tool_name: str, preview_only: bool = False, save_draft: bool = False):
+    reject_unknown_params(kwargs, _note_params()["properties"], tool_name)
+    account_file, title, images = require_note_args(kwargs)
+    declaration, declaration_info = resolve_declaration(NAME, kwargs, kwargs.get("declaration"))
+    body = str(kwargs.get("note") or "")
+    tags = clean_tags(kwargs.get("tags"))
+    schedule = parse_schedule(kwargs.get("schedule"))
+    debug = bool(kwargs.get("debug", False))
+    headless = bool(kwargs.get("headless", True))
+
+    from uploader.douyin_uploader.main_refactored import DOUYIN_PUBLISH_STRATEGY_SCHEDULED, DouYinNote
+    app = DouYinNote(
+        images, body, tags, schedule, account_file, title=title,
+        publish_strategy=DOUYIN_PUBLISH_STRATEGY_SCHEDULED if schedule else "immediate",
+        debug=debug, headless=headless,
+        bgm=str(kwargs.get("bgm") or ""),
+        declaration=declaration,
+        location=str(kwargs.get("location") or ""),
+        collection=(kwargs.get("collection") or None),
+        who_can_see=str(kwargs.get("who_can_see") or ""),
+        save_permission=str(kwargs.get("save_permission") or ""),
+        hotspot=str(kwargs.get("hotspot") or ""),
+        mini_program=(
+            {"name": kwargs.get("mini_program_name"), "type": kwargs.get("mini_program_type")}
+            if kwargs.get("mini_program_name")
+            else None
+        ),
+        cover_file=str(kwargs.get("cover_file") or ""),
+        cover_orientation=str(kwargs.get("cover_orientation") or "landscape"),
+        preview_only=preview_only,
+        save_draft=save_draft,
+    )
+    return app, declaration, declaration_info
+
+
+def _note_handler() -> Callable[..., Any]:
+    async def handler(**kwargs: Any) -> Dict[str, Any]:
+        app, declaration, declaration_info = _build_douyin_note_app(kwargs, tool_name="publish_note_to_douyin")
+        await run_main(app)
+        return {"success": True, "platform": NAME, "kind": "note",
+                "platform_readback": "not_performed",
+                "declaration": declaration, "declaration_source": declaration_info,
+                "message": "抖音 图文/笔记发布流程结束（success 不是平台回读）"}
+
+    return handler
+
+
+def _preview_note_handler() -> Callable[..., Any]:
+    async def handler(**kwargs: Any) -> Dict[str, Any]:
+        app, declaration, declaration_info = _build_douyin_note_app(
+            kwargs, tool_name="preview_note_douyin", preview_only=True
+        )
+        await run_main(app)
+        result = app.preview_result or {"success": False, "platform": NAME, "kind": "note", "published": False, "message": "未拿到抖音图文预览结果"}
+        result["declaration"] = declaration
+        result["declaration_source"] = declaration_info
+        return result
+
+    return handler
+
+
+def _draft_note_handler() -> Callable[..., Any]:
+    async def handler(**kwargs: Any) -> Dict[str, Any]:
+        app, declaration, declaration_info = _build_douyin_note_app(
+            kwargs, tool_name="save_draft_note_to_douyin", save_draft=True
+        )
+        await run_main(app)
+        result = app.draft_result or {"success": False, "platform": NAME, "kind": "note", "published": False, "message": "未确认抖音图文草稿已保存"}
+        result["declaration"] = declaration
+        result["declaration_source"] = declaration_info
+        return result
 
     return handler
 
@@ -162,13 +277,38 @@ def _check_handler() -> Callable[..., Any]:
 
 SPECS = [
     ToolSpec(
+        name="save_draft_to_douyin",
+        description="把视频存为抖音草稿（点「暂存离开」，绝不发布，发布接口被拦截）。thumbnail_landscape=4:3、thumbnail_portrait=3:4 可同时上传；"
+                    "marketing_declaration 声明营销推广；账号已有草稿时报错不覆盖。草稿保存在该账号的浏览器状态内，上传页「继续编辑」找回。",
+        parameters=_draft_params(),
+        handler=_draft_handler(),
+        category="douyin_publish",
+        output_summary="保存抖音草稿；published 恒为 False",
+    ),
+    ToolSpec(
         name="publish_video_to_douyin",
         description="发布视频到抖音。account_file 为抖音账号 cookie json 路径，file_path 为本地视频，title 为题；"
                     "支持商品链接、自主声明、位置、随机封面、小程序挂载、谁可以看、保存权限、关联热点、合集、封面朝向等。",
         parameters=_video_params(),
         handler=_video_handler(),
         category="douyin_publish",
-        output_summary="向抖音发布单个视频；成功返回 success=True",
+        output_summary="上传或预览流程结束；success 不是平台回读。标题超 30 字、换行或含 # 会在上传前报错",
+    ),
+    ToolSpec(
+        name="preview_note_douyin",
+        description="抖音图文「预览模式」：上传图片并填写标题/正文/话题/声明/位置等后停在「发布」前，截图并回读页面字段；绝不点击发布，发布接口被拦截。",
+        parameters=_note_params(),
+        handler=_preview_note_handler(),
+        category="douyin_publish",
+        output_summary="返回抖音图文页面回读与截图路径；published 恒为 False",
+    ),
+    ToolSpec(
+        name="save_draft_note_to_douyin",
+        description="把图文存为抖音草稿（点「暂存离开」，绝不发布，发布接口被拦截）。账号已有草稿时报错不覆盖。",
+        parameters=_note_params(),
+        handler=_draft_note_handler(),
+        category="douyin_publish",
+        output_summary="保存抖音图文草稿；published 恒为 False",
     ),
     ToolSpec(
         name="publish_note_to_douyin",

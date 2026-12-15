@@ -307,3 +307,45 @@ class VideoZoneTypes(enum.Enum):
     ANIMAL_COMPOSITE = 75
 
     VLOG = 19
+
+
+# ---- B站分区归一化 ------------------------------------------------------------
+# B站投稿只接受“叶子分区”；面板/预设里常存父分区（如 科技=188），直接提交会被平台记为
+# 未分区。下面把常见父分区归一到默认叶子分区（tid, 名称），未知 tid 原样返回。
+BILIBILI_PARENT_ZONES: dict = {
+    13: (33, "连载动画"),      # 番剧
+    167: (153, "国产动画"),    # 国创
+    1: (27, "综合"),           # 动画
+    4: (17, "单机游戏"),       # 游戏
+    3: (130, "其他音乐"),      # 音乐
+    129: (156, "舞蹈教程"),    # 舞蹈
+    181: (183, "影视剪辑"),    # 影视
+    5: (71, "综艺"),           # 娱乐
+    36: (201, "科学科普"),     # 知识
+    188: (95, "数码"),         # 科技
+    202: (203, "热点"),        # 资讯
+    211: (76, "美食制作"),     # 美食
+    160: (21, "日常"),         # 生活
+    223: (227, "购车攻略"),    # 汽车
+    155: (159, "时尚潮流"),    # 时尚
+    234: (238, "体育综合"),    # 体育
+    217: (75, "动物综合"),     # 动物圈
+}
+
+
+def normalize_bilibili_tid(tid):
+    """父分区 tid → 叶子分区 tid；不是已知父分区时原样返回。"""
+    try:
+        value = int(tid)
+    except (TypeError, ValueError):
+        return tid
+    return BILIBILI_PARENT_ZONES.get(value, (value, ""))[0]
+
+
+def bilibili_zone_name(tid) -> str:
+    """父分区 tid → 叶子分区名称；未知返回空串（调用方自行回退）。"""
+    try:
+        value = int(tid)
+    except (TypeError, ValueError):
+        return ""
+    return BILIBILI_PARENT_ZONES.get(value, (value, ""))[1]

@@ -37,6 +37,9 @@ if fastapi_app_path in sys.path:
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
+from utils.runtime_temp import ensure_project_temp
+ensure_project_temp(project_root.parent)
+
 if __name__ == "__main__":
     print(f"[DEBUG] Python executable: {sys.executable}")
     print(f"[DEBUG] Current working directory: {os.getcwd()}")
@@ -62,16 +65,19 @@ if __name__ == "__main__":
     if not result.installed:
         print(f"[PLAYWRIGHT] Chromium not ready: {result.error}")
 
+    # PM2 is the sole source watcher in the development stack. Do not nest
+    # uvicorn's reload process under it (duplicate reloads lose browser sessions).
+    auto_reload = settings.DEBUG and os.getenv("PRISM_RELOAD_MODE") != "pm2"
     reload_dirs = [
         str(project_root / name)
         for name in ("fastapi_app", "automation", "ai_service")
-    ] if settings.DEBUG else None
+    ] if auto_reload else None
 
     uvicorn.run(
         "fastapi_app.main:app",
         host=settings.HOST,
         port=settings.PORT,
-        reload=settings.DEBUG,
+        reload=auto_reload,
         reload_dirs=reload_dirs,
         log_level=settings.LOG_LEVEL.lower(),
         loop="asyncio",

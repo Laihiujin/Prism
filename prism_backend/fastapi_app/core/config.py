@@ -3,10 +3,14 @@
 使用 pydantic-settings 管理环境变量和配置
 """
 from pydantic_settings import BaseSettings, SettingsConfigDict
+import json
 import os
-from typing import List
+from typing import Dict, List
 from pathlib import Path
 from fastapi_app.core.runtime import get_backend_host, get_backend_port
+from fastapi_app.core.persona_runtime import read_persona_runtime
+
+_persona_runtime = read_persona_runtime()
 
 
 def _is_dev_repo(base_dir: Path) -> bool:
@@ -27,6 +31,35 @@ def _has_data_payload(root: Path) -> bool:
     except Exception:
         return False
     return False
+
+
+def _workspace_registry_path(base_dir: Path) -> Path:
+    configured = os.getenv("PRISM_RUNTIME_DATA_DIR", "").strip()
+    root = Path(configured) if configured else base_dir.parent / "runtime-data"
+    return root / "workspaces.json"
+
+
+def _resolve_workspace(base_dir: Path) -> tuple[str, str]:
+    """解析进程启动时生效的工作区 (id, 数据根目录)。
+
+    - 顺序：环境变量 `PRISM_WORKSPACE`（仅用于临时覆盖）→ 注册表 `active` → `default`
+    - `default` 表示历史布局：数据根就是 `_resolve_default_data_dir()` 的结果，
+      由调用方另行解析（此函数只返回空数据根）。
+    """
+    ws_id = (os.getenv("PRISM_WORKSPACE") or "").strip()
+    if not ws_id:
+        try:
+            payload = json.loads(_workspace_registry_path(base_dir).read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                ws_id = str(payload.get("active") or "").strip()
+        except (OSError, ValueError):
+            ws_id = ""
+    ws_id = ws_id or "default"
+    if ws_id == "default":
+        return "default", ""
+    configured = os.getenv("PRISM_RUNTIME_DATA_DIR", "").strip()
+    root = Path(configured) if configured else base_dir.parent / "runtime-data"
+    return ws_id, str(root / "workspaces" / ws_id)
 
 
 def _resolve_default_data_dir(base_dir: Path) -> Path:
@@ -84,8 +117,11 @@ class Settings(BaseSettings):
     # 路径配置
     BASE_DIR: Path = Path(__file__).parent.parent.parent
 
+    # 工作区（多环境隔离）：default = 历史布局，其它 = runtime-data/workspaces/<id>/data
+    WORKSPACE_ID: str = _resolve_workspace(BASE_DIR)[0]
+
     # 数据库路径
-    DATA_DIR: str = str(_resolve_default_data_dir(BASE_DIR))
+    DATA_DIR: str = _resolve_workspace(BASE_DIR)[1] or str(_resolve_default_data_dir(BASE_DIR))
 
     DATABASE_PATH: str = str(Path(DATA_DIR) / "db" / "database.db")
     COOKIE_DB_PATH: str = str(Path(DATA_DIR) / "db" / "cookie_store.db")
@@ -109,23 +145,26 @@ class Settings(BaseSettings):
 
     # ── Persona Studio（Browser Identity / Fingerprint / Profile 层）──
     # 是否启用 Persona Studio 集成（默认关，保持 patchright 直连）
-    PERSONA_ENABLED: bool = False
+    PERSONA_ENABLED: bool = _persona_runtime.get("PERSONA_ENABLED", False)
     # persona serve 的 HTTP API 地址
-    PERSONA_API_URL: str = "http://127.0.0.1:8787"
+    PERSONA_API_URL: str = _persona_runtime.get("PERSONA_API_URL", "http://127.0.0.1:8787")
     # 兼容旧配置名
     @property
     def PERSONA_API_BASE(self) -> str:
         return self.PERSONA_API_URL
     # Persona API 请求超时（秒）
     PERSONA_REQUEST_TIMEOUT: float = 15.0
-    # 每个账号默认的 Persona 引擎（cloak/camoufox/patchright/playwright）
-    PERSONA_DEFAULT_ENGINE: str = "patchright"
+    # 每个账号默认的 Persona 引擎：patchright（Chromium）或 camoufox（Firefox）。
+    # 已有 profile 用它自己的 engine，可用 account_browser_engine 工具按账号切换。
+    PERSONA_DEFAULT_ENGINE: str = _persona_runtime.get("PERSONA_DEFAULT_ENGINE", "patchright")
+    # 按平台覆盖新建 profile 的默认引擎，例如 {"douyin": "camoufox"}（环境变量里写 JSON）。
+    PERSONA_ENGINE_BY_PLATFORM: Dict[str, str] = {}
     # 创建 Persona Profile 时是否注入 Prism 账号固定代理
     PERSONA_INJECT_PROXY: bool = True
     # 浏览器环境启动超时（秒）
     PERSONA_LAUNCH_TIMEOUT: int = 60
     # 默认浏览器后端（patchright / persona）。账号 browser_backend=persona 时才走 PersonaBackend
-    PRISM_BROWSER_BACKEND_DEFAULT: str = "patchright"
+    PRISM_BROWSER_BACKEND_DEFAULT: str = _persona_runtime.get("PRISM_BROWSER_BACKEND_DEFAULT", "patchright")
 
     # 抖音登录模式：
     #   browser = 浏览器二维码登录（DouyinAdapter，正式/当前模拟路径）

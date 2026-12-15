@@ -66,12 +66,14 @@ class HybridCrawler:
         else:
             raise ValueError(f"Cannot extract BV ID from URL: {url}")
 
-    async def hybrid_parsing_single_video(self, url: str, minimal: bool = False):
+    async def hybrid_parsing_single_video(self, url: str, minimal: bool = False, douyin_crawler=None):
         # 解析抖音视频/Parse Douyin video
         if "douyin" in url:
             platform = "douyin"
-            aweme_id = await self.DouyinWebCrawler.get_aweme_id(url)
-            data = await self.DouyinWebCrawler.fetch_one_video(aweme_id)
+            # 允许调用方传入已绑定账号登录态的实例，避免污染共享单例
+            crawler = douyin_crawler or self.DouyinWebCrawler
+            aweme_id = await crawler.get_aweme_id(url)
+            data = await crawler.fetch_one_video(aweme_id)
             data = data.get("aweme_detail")
             # $.aweme_detail.aweme_type
             aweme_type = data.get("aweme_type")

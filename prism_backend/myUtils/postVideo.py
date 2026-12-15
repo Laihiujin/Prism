@@ -92,7 +92,8 @@ def _parse_publish_datetime(value):
     return 0
 
 
-def post_video_tencent(title,files,tags,account_file,category=TencentZoneTypes.LIFESTYLE.value,enableTimer=False,videos_per_day = 1, daily_times=None,start_days = 0, description='', publish_date=0):
+def post_video_tencent(title,files,tags,account_file,category=TencentZoneTypes.LIFESTYLE.value,enableTimer=False,videos_per_day = 1, daily_times=None,start_days = 0, description='', publish_date=0,
+                       short_title='', cover_3x4='', cover_4x3='', thumbnail_path=''):
     # 生成文件的完整路径
     account_file = [cookie_manager._resolve_cookie_path(file) for file in account_file]
     files = [Path(BASE_DIR / "videoFile" / file) for file in files]
@@ -111,14 +112,19 @@ def post_video_tencent(title,files,tags,account_file,category=TencentZoneTypes.L
             print(f"标题：{title}")
             print(f"描述：{description}")
             print(f"Hashtag：{tags}")
-            # TencentVideo 可能需要更新以支持 description，如果不支持，暂时忽略或拼接到 title
-            # 假设 TencentVideo 构造函数签名: (title, file_path, tags, publish_date, account_file, category)
-            # 如果它不支持 description，我们需要检查 uploader/tencent_uploader/main.py
-            # 暂时保持原样调用，后续确认 TencentVideo 是否支持
+            # TencentVideo 已支持 description / short_title / 两张封面；描述里已有的 #标签 由上传器去重
             # Resolve Proxy
             proxy = get_proxy_for_account(cookie)
-            
-            app = TencentVideo(title, str(file), tags, publish_datetimes[index], cookie, category, proxy=proxy)
+
+            app = TencentVideo(
+                title, str(file), tags, publish_datetimes[index], cookie, category,
+                thumbnail_path=thumbnail_path or None,
+                proxy=proxy,
+                description=description or '',
+                short_title=short_title or '',
+                cover_3x4=cover_3x4 or '',
+                cover_4x3=cover_4x3 or '',
+            )
             asyncio.run(app.main(), debug=False)
 
 

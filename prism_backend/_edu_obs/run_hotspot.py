@@ -26,7 +26,7 @@ async def main():
     from config.conf import LOCAL_CHROME_PATH
     async with async_playwright() as p:
         b = await p.chromium.launch(executable_path=LOCAL_CHROME_PATH, headless=False,
-                                    args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
+                                    args=["--disable-blink-features=AutomationControlled"])
         ctx = await b.new_context(storage_state=str(BASE / "cookiesFile/douyin_demo_account_.json"), permissions=["geolocation"])
         ctx = await set_init_script(ctx)
         page = await ctx.new_page()

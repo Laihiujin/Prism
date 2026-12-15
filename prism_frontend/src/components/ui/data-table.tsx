@@ -24,6 +24,8 @@ interface DataTableProps<TData, TValue> {
   data: TData[]
   pageSize?: number
   emptyText?: string
+  fitColumns?: boolean
+  stickyEndColumn?: string
 }
 
 export function DataTable<TData, TValue>({
@@ -31,6 +33,8 @@ export function DataTable<TData, TValue>({
   data,
   pageSize = 10,
   emptyText = "暂无数据",
+  fitColumns = false,
+  stickyEndColumn,
 }: DataTableProps<TData, TValue>) {
   const [sorting, setSorting] = React.useState<SortingState>([])
 
@@ -50,9 +54,9 @@ export function DataTable<TData, TValue>({
   })
 
   return (
-    <div className="space-y-3">
+    <div className="min-w-0 max-w-full space-y-3">
       <div className="rounded-2xl border border-border/70 bg-card overflow-x-auto">
-        <Table className="table-fixed w-full">
+        <Table className="table-fixed w-full" style={fitColumns ? { minWidth: 900 } : undefined}>
           <TableHeader>
             {table.getHeaderGroups().map((headerGroup) => (
               <TableRow key={headerGroup.id} className="border-border/50">
@@ -60,13 +64,13 @@ export function DataTable<TData, TValue>({
                   <TableHead
                     key={header.id}
                     colSpan={header.colSpan}
-                    className="relative select-none text-muted-foreground border-r border-border/40 last:border-r-0"
-                    style={{ width: header.getSize() }}
+                    className={cn("relative select-none px-2 text-muted-foreground border-r border-border/40 last:border-r-0", header.column.id === stickyEndColumn && "sticky right-0 z-20 bg-card")}
+                    style={{ width: fitColumns ? `${header.getSize() / table.getTotalSize() * 100}%` : header.getSize() }}
                   >
                     {header.isPlaceholder ? null : (
                       <div
                         className={cn(
-                          "pr-3",
+                          "pr-1",
                           header.column.getCanSort() ? "cursor-pointer select-none" : undefined
                         )}
                         onClick={header.column.getToggleSortingHandler()}
@@ -99,8 +103,8 @@ export function DataTable<TData, TValue>({
                   {row.getVisibleCells().map((cell) => (
                     <TableCell
                       key={cell.id}
-                      style={{ width: cell.column.getSize() }}
-                      className="border-r border-border/40 last:border-r-0"
+                      style={{ width: fitColumns ? `${cell.column.getSize() / table.getTotalSize() * 100}%` : cell.column.getSize() }}
+                      className={cn("border-r border-border/40 last:border-r-0", fitColumns && "overflow-hidden", cell.column.id === stickyEndColumn && "sticky right-0 z-10 bg-card")}
                     >
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </TableCell>

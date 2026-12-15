@@ -1,9 +1,20 @@
 """
 发布模块的Pydantic Schema定义
 """
-from pydantic import BaseModel, Field, field_validator, AliasChoices
-from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+
+
+def explicit_description(requested: Optional[str], stored: Optional[str]) -> str:
+    """调用方省略 description（None）时，可以用素材里的描述。
+
+    调用方传了字符串，包括空串，就按这个字符串发布，不再换成 ai_description。
+    """
+    if requested is None:
+        return stored or ""
+    return requested
 
 
 class BatchTaskItem(BaseModel):
@@ -42,6 +53,8 @@ class BatchTaskItem(BaseModel):
     # 🆕 NEW: AI 多组标签/话题 — 本素材参与自动轮转（按账号/任务顺序取不同组）；
     # 开启后本素材的 title/topics 若为页面自动填充的默认值将被忽略，以 DB 存储组为准。
     use_ai_tag_group: Optional[bool] = Field(None, description="本素材启用多组自动轮转（true=自动取组）")
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class BatchPublishRequest(BaseModel):
@@ -157,6 +170,7 @@ class BatchPublishRequest(BaseModel):
         return v
 
     class Config:
+        extra = "forbid"
         json_schema_extra = {
             "example": {
                 "file_ids": [1, 2, 3],

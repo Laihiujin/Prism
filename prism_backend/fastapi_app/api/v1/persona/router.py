@@ -12,6 +12,36 @@ from fastapi_app.services import persona_dashboard
 router = APIRouter(prefix="/persona", tags=["Persona"])
 
 
+@router.get("/runtime")
+async def runtime_status():
+    from fastapi_app.services.persona_tools import persona_runtime_status
+    return await persona_runtime_status()
+
+
+@router.get("/profiles")
+async def profiles_list():
+    from fastapi_app.services.persona_tools import persona_profiles_list
+    return await persona_profiles_list()
+
+
+@router.post("/profiles")
+async def profile_create(body: dict):
+    from fastapi_app.services.persona_tools import persona_profile_create
+    return await persona_profile_create(name=str(body.get("name") or ""), engine=str(body.get("engine") or "patchright"))
+
+
+@router.post("/profiles/{profile_id}/start")
+async def profile_start(profile_id: str):
+    from fastapi_app.services.persona_tools import persona_profile_start
+    return await persona_profile_start(profile_id=profile_id, headless=True)
+
+
+@router.post("/profiles/{profile_id}/stop")
+async def profile_stop(profile_id: str):
+    from fastapi_app.services.persona_tools import persona_profile_stop
+    return await persona_profile_stop(profile_id=profile_id)
+
+
 @router.get("/dashboard/status")
 async def dashboard_status():
     """Dashboard 前端进程状态（running / url / persona API 在线与否）。"""

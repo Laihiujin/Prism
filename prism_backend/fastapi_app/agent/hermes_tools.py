@@ -354,61 +354,63 @@ class GenerateAIMetadataTool(BaseTool):
 # 发布功能工具
 # ============================================
 
+# /publish/batch（BatchPublishRequest）实际接收的可选字段：原样转发，值为 false/0/"" 也保留
+_BATCH_FORWARD_FIELDS = (
+    "cover_path", "scheduled_time", "items", "declaration", "location", "random_cover",
+    "miniprogram_link", "miniprogram_title", "platform_settings", "use_ai_tag_groups",
+    "interval_control_enabled", "interval_mode", "interval_seconds", "random_offset",
+    "assignment_strategy", "one_per_account_mode", "per_platform_overrides",
+    "allow_duplicate_publish", "dedup_window_days",
+)
+
+
 class PublishBatchVideosTool(BaseTool):
-    """发布视频到平台"""
+    """发布视频到平台（经 /publish/batch 建 Celery 任务）"""
 
     name: str = "publish_batch_videos"
     description: str = (
-        "⭐ 核心功能：发布视频到社交媒体平台\n"
+        "批量发布：经 /publish/batch 为每个账号×视频创建发布任务（真实发布，需 操作者 对账号/平台/定稿内容批准）。\n"
         "\n"
-        "使用步骤：\n"
-        "1. 先用 list_accounts 获取账号ID\n"
-        "2. 用 list_files 获取视频ID\n"
-        "3. 调用本工具发布\n"
-        "\n"
-        "必填参数说明：\n"
-        "- file_ids: 视频ID数组，如 [1, 2, 3]\n"
-        "- accounts: 账号ID数组，如 ['账号A', '账号B']\n"
-        "- title: 标题字符串\n"
-        "- topics: 必须恰好4个标签的数组，如 ['美食', '探店', '推荐', '种草']\n"
-        "\n"
-        "平台代码（可选）：1=小红书, 2=视频号, 3=抖音, 4=快手, 5=B站, 6=TikTok, 7=YouTube, 8=百家号\n"
+        "使用步骤：1. list_accounts 取账号ID；2. list_files 取视频ID；3. 调用本工具。\n"
+        "- title/description/topics 按定稿原样传，工具不会补标签、改标题；话题数量不做强制。\n"
+        "- title 传空串时后端仍会改用素材 ai_title（因此本工具仍不能用于定稿发布）。"
+        "description 传空串会按空正文提交，不再换成 ai_description；不传 description 时后端仍可能用素材描述。\n"
+        "- 可选字段原样转发：cover_path、scheduled_time、items（逐条覆盖）、declaration、platform_settings"
+        "（各平台专属配置，如 channels.short_title / video_mark、bilibili.tid / creation_statement）等。\n"
+        "- 不认识的参数直接报错，不会静默丢弃；需要预览/草稿/逐字段回读时请用各平台专用工具。\n"
+        "- 素材标为 AI 生成时：抖音/视频号/B站自动补 AI 声明，冲突或平台不能设置声明时该任务失败。\n"
+        "平台代码（可选）：1=小红书, 2=视频号, 3=抖音, 4=快手, 5=B站, 6=TikTok, 7=YouTube\n"
     )
     parameters: dict = {
         "type": "object",
         "properties": {
-            "file_ids": {
-                "type": "array",
-                "items": {"type": "integer"},
-                "description": "视频ID列表，例如 [1, 2, 3]"
-            },
-            "accounts": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "账号ID列表，例如 ['抖音账号1', '快手账号2']"
-            },
-            "title": {
-                "type": "string",
-                "description": "视频标题"
-            },
-            "topics": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "必须恰好4个标签，例如 ['美食', '探店', '推荐', '种草']",
-                "minItems": 4,
-                "maxItems": 4
-            },
-            "platform": {
-                "type": "integer",
-                "description": "（可选）平台代码: 1=小红书, 2=视频号, 3=抖音, 4=快手, 5=B站, 6=TikTok, 7=YouTube, 8=百家号。不填则自动根据账号分配"
-            },
-            "description": {
-                "type": "string",
-                "description": "（可选）视频描述",
-                "default": ""
-            }
+            "file_ids": {"type": "array", "items": {"type": "integer"}, "description": "视频ID列表，例如 [1, 2, 3]"},
+            "accounts": {"type": "array", "items": {"type": "string"}, "description": "账号ID列表"},
+            "title": {"type": "string", "description": "定稿标题（原样使用，超平台上限直接报错）"},
+            "topics": {"type": "array", "items": {"type": "string"}, "description": "定稿话题（可选，原样使用）"},
+            "platform": {"type": "integer", "description": "（可选）平台代码；不填则按账号平台分组"},
+            "description": {"type": "string", "description": "（可选）定稿描述"},
+            "cover_path": {"type": "string", "description": "（可选）统一封面路径"},
+            "scheduled_time": {"type": "string", "description": "（可选）平台侧定时发布时间，如 2026-11-12 10:00"},
+            "items": {"type": "array", "items": {"type": "object"}, "description": "（可选）逐条覆盖：file_id/title/description/topics/cover_path/platform_titles/declaration 等"},
+            "declaration": {"type": "string", "description": "（可选）抖音自主声明原文"},
+            "location": {"type": "string", "description": "（可选）地理位置/POI"},
+            "random_cover": {"type": "boolean", "description": "（可选）随机封面"},
+            "miniprogram_link": {"type": "string", "description": "（可选）小程序链接"},
+            "miniprogram_title": {"type": "string", "description": "（可选）小程序标题"},
+            "platform_settings": {"type": "object", "description": "（可选）各平台专属配置，键为 douyin/channels/bilibili/xiaohongshu 等"},
+            "use_ai_tag_groups": {"type": "boolean", "description": "（可选）按账号轮转素材的 AI 标签组（会替换标题/话题，定稿发布不要开）"},
+            "interval_control_enabled": {"type": "boolean"},
+            "interval_mode": {"type": "string", "enum": ["account_first", "video_first"]},
+            "interval_seconds": {"type": "integer"},
+            "random_offset": {"type": "integer"},
+            "assignment_strategy": {"type": "string"},
+            "one_per_account_mode": {"type": "string"},
+            "per_platform_overrides": {"type": "object"},
+            "allow_duplicate_publish": {"type": "boolean"},
+            "dedup_window_days": {"type": "integer"},
         },
-        "required": ["file_ids", "accounts", "title", "topics"]
+        "required": ["file_ids", "accounts", "title"]
     }
 
     async def execute(
@@ -416,30 +418,35 @@ class PublishBatchVideosTool(BaseTool):
         file_ids: List[int],
         accounts: List[str],
         title: str,
-        topics: List[str],
+        topics: Optional[List[str]] = None,
         platform: Optional[int] = None,
-        description: Optional[str] = "",
+        description: Optional[str] = None,
         **kwargs
     ) -> ToolResult:
-        """批量发布视频"""
+        """批量发布视频：定稿字段原样转发，未知参数直接拒绝"""
+        unknown = sorted(key for key in kwargs if key not in _BATCH_FORWARD_FIELDS)
+        if unknown:
+            return ToolResult(
+                error=f"❌ publish_batch_videos 不认识参数 {unknown}（不会静默丢弃）。"
+                      f"可用可选参数：{list(_BATCH_FORWARD_FIELDS)}；平台专属字段请放进 platform_settings，"
+                      "或改用对应平台的专用发布/预览工具。"
+            )
         try:
-            # 验证话题标签数量
-            if len(topics) != 4:
-                return ToolResult(
-                    error=f"❌ 话题标签必须恰好 4 个，当前提供了 {len(topics)} 个。请重新生成。"
-                )
-
-            batch_data = {
+            batch_data: Dict[str, Any] = {
                 "file_ids": file_ids,
                 "accounts": accounts,
                 "title": title,
-                "description": description or "",
-                "topics": topics,
-                "priority": 5  # 固定优先级
+                "priority": 5,
             }
-
+            if description is not None:
+                batch_data["description"] = description
+            if topics is not None:
+                batch_data["topics"] = list(topics)
             if platform is not None:
                 batch_data["platform"] = platform
+            for key in _BATCH_FORWARD_FIELDS:
+                if key in kwargs and kwargs[key] is not None:
+                    batch_data[key] = kwargs[key]
 
             async with httpx.AsyncClient(timeout=180.0) as client:
                 response = await client.post(
@@ -449,15 +456,16 @@ class PublishBatchVideosTool(BaseTool):
                 response.raise_for_status()
                 result = response.json()
 
-                batch_info = result.get("data", {})
+                batch_info = result.get("data", {}) or {}
 
-                output = f"✅ 批量发布任务已创建！\n"
+                output = "批量发布任务已提交（任务创建≠已发布，需按任务状态与平台回读核实）\n"
                 output += f"- 批次 ID: {batch_info.get('batch_id')}\n"
                 output += f"- 总任务数: {batch_info.get('total_tasks')}\n"
-                output += f"- 成功: {batch_info.get('success_count')}\n"
-                output += f"- 失败: {batch_info.get('failed_count')}\n"
-                output += f"- 视频数: {len(file_ids)}\n"
-                output += f"- 账号数: {len(accounts)}\n"
+                output += f"- 已建任务: {batch_info.get('success_count')}\n"
+                output += f"- 建任务失败: {batch_info.get('failed_count')}\n"
+                for task in batch_info.get("tasks") or []:
+                    if task.get("status") == "failed":
+                        output += f"  - file_id={task.get('file_id')} 失败: {task.get('error_message')}\n"
 
                 return ToolResult(output=output)
 
@@ -475,7 +483,8 @@ class CreatePublishPlanTool(BaseTool):
 
     name: str = "create_publish_preset"
     description: str = (
-        "创建一个发布预设模板，保存发布配置以便重复使用。"
+        "创建一个发布预设模板（只保存：单个平台、账号、标题、话题）。"
+        "预设表没有封面、声明、平台专属配置、定时字段；这些请在发布时用 publish_batch_videos 或专用工具显式传。"
     )
     parameters: dict = {
         "type": "object",
@@ -521,17 +530,16 @@ class CreatePublishPlanTool(BaseTool):
             resolved_accounts = await _resolve_account_ids(accounts, platform)
             if not resolved_accounts:
                 return ToolResult(error="没有找到可用的账号。")
+            # 键名对齐 PresetManager.create_preset 实际读取的字段（platforms/default_title/default_tags），
+            # 旧键 platform/default_title_template/default_topics 会被存成空值
             preset_data = {
                 "name": name,
-                "platform": platform,
+                "platforms": [platform],
                 "accounts": resolved_accounts,
-                "default_title_template": default_title_template or "",
-                "default_description": "",
-                "default_topics": default_topics or [],
-                "schedule_enabled": False,
-                "videos_per_day": 1,
-                "schedule_date": "",
-                "time_point": ""
+                "default_title": default_title_template or "",
+                "description": "",
+                "default_tags": list(default_topics or []),
+                "scheduleEnabled": False,
             }
 
             async with httpx.AsyncClient(timeout=60.0) as client:
@@ -597,7 +605,8 @@ class UsePresetToPublishTool(BaseTool):
 
     name: str = "use_preset_to_publish"
     description: str = (
-        "使用已有的发布预设来快速发布视频。"
+        "使用已有发布预设发布视频（真实发布，需 操作者 批准）。预设只带单平台、账号、标题、描述、话题；"
+        "预设含多个平台或定时设置时后端会拒绝；封面、声明、平台专属配置请改用 publish_batch_videos 或专用工具。"
     )
     parameters: dict = {
         "type": "object",
@@ -628,6 +637,9 @@ class UsePresetToPublishTool(BaseTool):
     ) -> ToolResult:
         """使用预设发布"""
         try:
+            if kwargs:
+                return ToolResult(error=f"use_preset_to_publish 不认识参数 {sorted(kwargs)}（不会静默丢弃）；"
+                                        "封面/声明/平台配置请用 publish_batch_videos 或专用工具")
             params = {"file_ids": file_ids}
             if override_title:
                 params["override_title"] = override_title
@@ -642,10 +654,10 @@ class UsePresetToPublishTool(BaseTool):
 
                 batch_info = result.get("data", {})
 
-                output = f"✅ 使用预设发布成功！\n"
+                output = "已按预设提交发布任务（任务创建≠已发布，需按任务状态与平台回读核实）\n"
                 output += f"- 预设 ID: {preset_id}\n"
-                output += f"- 成功任务: {batch_info.get('success_count')}\n"
-                output += f"- 失败任务: {batch_info.get('failed_count')}\n"
+                output += f"- 已建任务: {batch_info.get('success_count')}\n"
+                output += f"- 建任务失败: {batch_info.get('failed_count')}\n"
 
                 return ToolResult(output=output)
 

@@ -1,10 +1,11 @@
 # Prism MCP / CLI 契约 / 平台注册表
 
-本页记录三块与「AI 工具 / 智能体接入」相关的能力：
+本页记录与「AI 工具 / 智能体接入」相关的能力：
 
-1. **MCP 服务**（`prism mcp`）——暴露给 AI 工具的 4 个动作工具。
-2. **CLI 契约**——统一入口 + 语义化退出码 + JSON 输出。
-3. **平台注册表**——平台代码→名称→别名→URL→上传器的统一映射。
+1. **工具目录 MCP**（`prism mcp`）：暴露 Prism 业务工具。
+2. **Agent MCP**（`prism agent-mcp`）：暴露 Prism 内置 Hermes agent 本身，沙箱限定 Prism 项目。
+3. **CLI 契约**：统一入口 + 语义化退出码 + JSON 输出。
+4. **平台注册表**：平台代码→名称→别名→URL→上传器的统一映射。
 
 设计参考 MatrixMedia（`hanliang97/MatrixMedia`）的「外部命令 + argv + 退出码 +
 JSON stdout」约定，目标：任何支持 shell 的 AI 编排工具（OpenClaw / Claude Code /
@@ -12,46 +13,72 @@ Codex / Dify / n8n / WorkBuddy 等）都能直接接入 Prism，无需业务方�
 
 ---
 
-## 1. MCP 服务
+## 1. 工具目录 MCP
 
-这 4 个能力同时登记在**声明式工具注册中心**（`fastapi_app/services/tool_catalog.py`），
-因此有三层自动暴露：
+`python prism_cli.py mcp` 与 `python -m fastapi_app.agent.mcp_server` 是同一个服务：
+stdio JSON-RPC，暴露 `hermes_tools*.py` / `tikhub_tools.py` 中的 `BaseTool` 子类，
+以及**声明式工具注册中心**（`fastapi_app/services/tool_catalog.py`）里的全部工具
+（当前约 97 个）。同一批工具也可通过 `prism tool list` / `prism tool invoke` 调用。
 
-| 暴露层 | 入口 |
-| --- | --- |
-| `prism tool list` / `prism tool invoke` | 命令行 |
-| `python -m fastapi_app.agent.mcp_server` | 声明式 MCP（含所有目录工具） |
-| `python prism_cli.py mcp` | 专用 MCP 服务（同构 4 工具） |
+Prism 内置 Hermes 已在 `runtime-data/hermes-home/config.yaml` 的 `mcp_servers.prism`
+注册此服务（由 `hermes_config.sync_agent_config_to_runtime` 写入）。
 
-### 启动（stdio）
+后端默认地址 `PRISM_BACKEND_URL`（默认 `http://127.0.0.1:7000`），发布走
+`/api/v1/publish/batch`（Celery + 浏览器模式，不涉及 HTTP 逆向登录）。
 
-```bash
-# 项目根目录
-python prism_cli.py mcp            # 专用 MCP 服务（4 个工具）
-python -m fastapi_app.agent.mcp_server   # 声明式 MCP（68 个工具，含这 4 个）
-```
+常用工具：`list_accounts`、`list_history`、`publish_video`、`publish_article`
+（返回 `{"ok": bool, "message": str, "data": ...}` 信封；历史记录的 `error_message`
+默认截断到 500 字符）。
 
-MCP 客户端通过 stdio 拉起上命令即可。后端默认地址 `PRISM_BACKEND_URL`
-（默认 `http://127.0.0.1:7000`），发布走 `/api/v1/publish/batch`（Celery +
-浏览器模式，不涉及 HTTP 逆向登录）。
-
-### 工具（4 个）
-
-| 工具名                | 说明                            | 关键参数 |
-| --------------------- | ------------------------------- | -------- |
-| `list_accounts`       | 列出所有平台账号                | `count`  |
-| `list_history`        | 查询发布历史（可筛选）          | `platform`/`status`/`limit` |
-| `publish_video`       | 按素材批量发布到账号            | `file_ids`/`accounts`/`title`/`platform`/`description`/`topics`/`scheduled_time` |
-| `publish_article`     | 图文/文章发布（以素材文件为载体）| `file_ids`/`accounts`/`title`/`content`/`platform`/`scheduled_time` |
-
-返回统一 JSON 信封：`{"ok": bool, "message": str, "data": ...}`。
-历史记录中的 `error_message` 会被截断（默认 500 字符），避免返回体积过大。
-
-实现文件：`prism_backend/mcp_server.py`。
+实现：`prism_backend/fastapi_app/agent/mcp_server.py`。
 
 ---
 
-## 2. CLI 契约
+## 2. Agent MCP（Prism 专用沙箱）
+
+```bash
+# 项目根目录
+python prism_cli.py agent-mcp
+# 或：PYTHONPATH=prism_backend PRISM_APP_ROOT=<Prism 根> python -m fastapi_app.agent.agent_mcp_server
+```
+
+给**外部** MCP 客户端（DSH / Claude Code / Codex / Cursor）用：客户端交一个自然语言目标，
+Prism 内置 Hermes（`runtime-data/hermes-home` + `runtime-data/envs/components/hermes`）
+带着 Prism 的 skills 和 `prism` 工具目录去执行。
+
+| 工具 | 说明 |
+| --- | --- |
+| `prism_agent_run` | `goal`（必填）、`context`（可选对象）、`timeout_s`（默认 600，上限 1800）。返回 agent 最终输出；会真实执行操作，是否允许发布要写进 goal。 |
+| `prism_agent_status` | 只读：沙箱根目录、Hermes home、Hermes python、是否安装、模型是否配置。 |
+
+沙箱约束：
+
+- `PRISM_APP_ROOT`（缺省为源码所在仓库）下必须有 `prism_backend/fastapi_app`，否则退出码 2 拒绝启动。
+- 启动时加载 `runtime-data/runtime-manifest.json` 的 `environment`，固定使用 Prism 专用
+  `HERMES_HOME`，不会用到用户全局 Hermes（`%LOCALAPPDATA%\hermes`、`~/.hermes`）。
+- 强制 `PRISM_HERMES_WORKSPACE` = Prism 根目录；`context` 里出现 `cwd` / `workspace` /
+  `workspace_root` / `hermes_home` / `home` / `env` 会被拒绝。
+- 一次调用一个目标，超时后杀掉 Hermes 进程。
+- 协议 stdout 独占，其余输出全部走 stderr。
+
+**不要**把它注册进 Prism Hermes 自己的 `mcp_servers`，否则 Hermes 会递归调用自身。
+
+客户端配置示例（stdio）：
+
+```yaml
+command: /path/to/prism\prismenv\python.exe
+args: [prism_cli.py, agent-mcp]
+cwd: /path/to/prism
+env:
+  PRISM_APP_ROOT: /path/to/prism
+```
+
+实现：`prism_backend/fastapi_app/agent/agent_mcp_server.py`；
+测试：`prism_backend/fastapi_app/tests/test_agent_mcp_server.py`。
+
+---
+
+## 3. CLI 契约
 
 `prism_cli.py` 是统一入口，子命令：
 
@@ -61,7 +88,8 @@ prism tool list                                      # 声明式工具注册中�
 prism tool invoke <name> --json '<params>'           # 调用某个已声明工具
 prism accounts [--count N]                           # 账号列表（JSON）
 prism history [--platform N] [--status S] [--limit N] # 发布历史（JSON）
-prism mcp                                            # 启动 MCP stdio 服务
+prism mcp                                            # 启动工具目录 MCP stdio 服务
+prism agent-mcp                                      # 启动 Agent MCP stdio 服务（Prism 沙箱）
 prism <platform> login|check|upload-video|upload-note # 平台级操作
 ```
 
@@ -71,7 +99,7 @@ prism <platform> login|check|upload-video|upload-note # 平台级操作
 | --- | --- |
 | `0` | 成功 |
 | `1` | 一般异常 |
-| `2` | 参数 / 用法错误（argparse、取值校验）|
+| `2` | 参数 / 用法错误（argparse、取值校验）；`agent-mcp` 不在 Prism checkout 内 |
 | `3` | 业务失败（登录失败、上传失败、后端不可达、账号未登录）|
 
 `accounts` / `history` 与 `tool invoke` 均输出 JSON 信封
@@ -83,7 +111,7 @@ prism <platform> login|check|upload-video|upload-note # 平台级操作
 
 ---
 
-## 3. 平台注册表（单一事实来源）
+## 4. 平台注册表（单一事实来源）
 
 `prism_backend/platforms/registry.py` 是「平台」所有映射的权威来源：
 

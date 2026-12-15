@@ -13,7 +13,7 @@ TikTokAPPCrawler = TikTokAPPCrawler()
             summary="获取单个作品数据/Get single video data"
             )
 async def fetch_one_video(request: Request,
-                          aweme_id: str = Query(examples={"example": {"value": "7350810998023949599"}}, description="作品id/Video id")):
+                          aweme_id: str = Query(openapi_examples={"example": {"value": "7350810998023949599"}}, description="作品id/Video id")):
     """
     # [中文]
     ### 用途:

@@ -4,13 +4,16 @@
 """
 
 from utils.subprocesses import hidden_process_kwargs
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Body
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Body, Request
+from pydantic import BaseModel, Field
 from typing import Optional, Dict, Any
 import asyncio
+import logging
 import os
+import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from datetime import datetime, timedelta
 
@@ -31,6 +34,171 @@ SCRIPTS_DIR = Path(__file__).parent.parent.parent.parent / "scripts"
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[5]
+
+
+def _automation_worker_url(path: str) -> str:
+    """Worker HTTP 基址。默认回环，容器用 AUTOMATION_WORKER_URL 指到 worker 服务。"""
+    base = os.environ.get("AUTOMATION_WORKER_URL", "http://127.0.0.1:7001").rstrip("/")
+    if not path.startswith("/"):
+        path = "/" + path
+    return base + path
+
+
+# ========== 本地 PM2 控制 ==========
+# 打包版通过外部 PM2 HTTP API（PM2_API_URL，默认 127.0.0.1:7002）管进程；源码部署
+# 没有这个服务，网页版设置里的「重启后端 / 重启全部」因此一直报 503。这里在外部
+# API 不可达时改为直接驱动仓库自带的 pm2 CLI。
+
+logger = logging.getLogger(__name__)
+
+_PM2_SERVICE_ALIASES = {
+    "backend": "prism-backend",
+    "frontend": "prism-frontend",
+    "worker": "prism-worker",
+    "automation-worker": "prism-worker",
+    "celery": "prism-celery",
+    "celery-worker": "prism-celery",
+}
+
+
+def _active_pm2_home(root: Path) -> str:
+    """找到真正活着的 PM2_HOME。
+
+    源码部署下守护进程通常在 `~/.pm2`（`pm2.pid` / `dump.pm2` 最新），而仓库里
+    `runtime-data/pm2` 可能是很早的旧副本。写死旧副本会让 `pm2 restart` 打到
+    不存在的 daemon（返回 500、服务其实没重启）。这里按「dump 时间戳最新」挑。
+    """
+    configured = os.getenv("PM2_HOME", "").strip()
+    if configured:
+        return configured
+    candidates = [Path.home() / ".pm2", root / "runtime-data" / "pm2"]
+    alive: list[tuple[float, Path]] = []
+    for candidate in candidates:
+        try:
+            stamps = [
+                (candidate / name).stat().st_mtime
+                for name in ("dump.pm2", "pm2.pid")
+                if (candidate / name).is_file()
+            ]
+        except OSError:
+            continue
+        if stamps:
+            alive.append((max(stamps), candidate))
+    if alive:
+        alive.sort(reverse=True)
+        return str(alive[0][1])
+    return str(root / "runtime-data" / "pm2")
+
+
+def _local_pm2_command() -> Optional[tuple[list[str], Dict[str, str]]]:
+    """仓库自带的 pm2 CLI 调用方式；拿不到（缺少 node 或 pm2）时返回 None。"""
+    root = _repo_root()
+    cli = root / "node_modules" / "pm2" / "bin" / "pm2"
+    if not cli.is_file():
+        return None
+    node = os.getenv("PRISM_NODE") or shutil.which("node")
+    if not node:
+        return None
+    env = dict(os.environ)
+    env["PM2_HOME"] = _active_pm2_home(root)
+    return [node, str(cli)], env
+
+
+def _run_local_pm2(args: list[str], timeout: int = 180) -> str:
+    command = _local_pm2_command()
+    if command is None:
+        raise HTTPException(status_code=503, detail="未找到本地 pm2（node_modules/pm2 或 node）")
+    exe, env = command
+    try:
+        result = subprocess.run(
+            [*exe, *args], env=env, cwd=str(_repo_root()),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, **hidden_process_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail=f"pm2 {' '.join(args)} 超时")
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "pm2 执行失败").strip()
+        raise HTTPException(status_code=500, detail=detail[-400:])
+    return result.stdout or ""
+
+
+def _local_pm2_names() -> list[str]:
+    import json as _json
+
+    try:
+        rows = _json.loads(_run_local_pm2(["jlist"]) or "[]")
+    except (ValueError, HTTPException):
+        return []
+    return [row["name"] for row in rows if isinstance(row, dict) and row.get("name")]
+
+
+def _restart_via_local_pm2(target: str) -> Dict[str, Any]:
+    """用本地 CLI 重启 target（"all" / 别名 / pm2 应用名）。
+
+    `pm2 restart all` 会把当前正在响应这个请求的后端进程一起重启，所以碰到
+    prism-backend 时延迟一秒在后台执行，先把响应发回去。
+    """
+    raw = (target or "").strip().lower()
+    if raw in ("", "all"):
+        names = _local_pm2_names()
+    else:
+        names = [_PM2_SERVICE_ALIASES.get(raw, (target or "").strip())]
+    kills_backend = "prism-backend" in names
+
+    def _run() -> None:
+        try:
+            for name in names:
+                _run_local_pm2(["restart", name])
+        except Exception as exc:  # pragma: no cover - 后台尽力而为
+            logger.warning(f"[pm2] 本地重启 {names} 失败: {exc}")
+
+    if kills_backend:
+        threading.Timer(1.0, _run).start()
+        return {"success": True, "scheduled": True, "services": names, "source": "local-pm2"}
+    _run()
+    return {"success": True, "scheduled": False, "services": names, "source": "local-pm2"}
+
+
+def _local_pm2_fallback(endpoint: str, method: str) -> Optional[Dict[str, Any]]:
+    """外部 PM2 HTTP API 不可用时的本地实现；不适用则返回 None。"""
+    if _local_pm2_command() is None:
+        return None
+    import json as _json
+
+    if endpoint == "/health":
+        return {"status": "ok", "source": "local-pm2"}
+    if endpoint == "/status":
+        try:
+            rows = _json.loads(_run_local_pm2(["jlist"]) or "[]")
+        except HTTPException:
+            return None
+        return {
+            "status": "success",
+            "source": "local-pm2",
+            "processes": [
+                {
+                    "name": row.get("name"),
+                    "pm_id": row.get("pm_id"),
+                    "pid": row.get("pid"),
+                    "status": (row.get("pm2_env") or {}).get("status"),
+                    "restarts": (row.get("pm2_env") or {}).get("restart_time"),
+                }
+                for row in rows
+                if isinstance(row, dict)
+            ],
+        }
+    if endpoint.startswith("/restart"):
+        return _restart_via_local_pm2(endpoint[len("/restart/"):] if "/restart/" in endpoint else "all")
+    if endpoint == "/stop":
+        names = _local_pm2_names()
+        threading.Timer(1.0, lambda: _run_local_pm2(["stop", "all"])).start()
+        return {"success": True, "scheduled": True, "services": names, "source": "local-pm2"}
+    if endpoint == "/start":
+        threading.Timer(1.0, lambda: _run_local_pm2(
+            ["start", str(_repo_root() / "ecosystem.config.js"), "--update-env"])).start()
+        return {"success": True, "scheduled": True, "source": "local-pm2"}
+    return None
 
 
 def _browsers_root() -> Path:
@@ -78,9 +246,7 @@ def _resolve_chromium_path(browsers_root: Path) -> Optional[Path]:
     for directory in _sorted_subdirs(chromium_root, "chromium-"):
         candidates.append(directory / "chrome-win64" / "chrome.exe")
         candidates.append(directory / "chrome-win" / "chrome.exe")
-    for directory in _sorted_subdirs(browsers_root / "chrome-for-testing", "chrome-"):
-        candidates.append(directory / "chrome-win64" / "chrome.exe")
-
+    # chrome-for-testing 已按项目要求禁用，不再作为候选
     return _first_existing_path(candidates)
 
 
@@ -273,7 +439,7 @@ async def check_config():
         try:
             import httpx
 
-            resp = httpx.get("http://127.0.0.1:7001/health", timeout=3.0)
+            resp = httpx.get(_automation_worker_url("/health"), timeout=3.0)
             resp.raise_for_status()
             browser_ok = resp.json().get("status") == "ok"
         except Exception:
@@ -309,25 +475,239 @@ async def browser_runtime_status():
 @router.get("/browser-runtime/platform-preferences")
 def browser_platform_preferences():
     import json
+    from tools import project_browsers
     from tools.browser_provider_registry import runtime_data_root
     path = runtime_data_root() / "platform-browser-preferences.json"
-    return {"success": True, "preferences": json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}}
+    preferences = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    # effective：每个平台真正会启动的组件，供设置页显示"当前生效"，避免与"已设置"重复
+    return {
+        "success": True,
+        "preferences": preferences,
+        "effective": project_browsers.effective_browsers_by_platform(),
+    }
+
+
+@router.get("/browser-runtime/available-browsers", summary="已安装的项目内嵌浏览器")
+def browser_available_list():
+    """设置页按平台选择浏览器时只允许这里列出的项目内组件。"""
+    from tools import project_browsers
+
+    return {"success": True, **project_browsers.available_browsers()}
+
+
+def _creator_browser_id() -> str:
+    from tools import project_browsers
+
+    try:
+        return str(project_browsers.resolve_for_creator_center().get("id") or "")
+    except Exception:
+        return ""
+
+
+def _close_creator_center_sessions() -> Dict[str, Any]:
+    """创作者中心浏览器变了就立刻关掉已打开的会话。Worker 不在线时不让保存失败。"""
+    import httpx
+
+    url = _automation_worker_url("/creator/close-all")
+    try:
+        resp = httpx.post(url, timeout=3.0)
+        data = resp.json() if resp.content else {}
+        if not isinstance(data, dict):
+            data = {}
+        ok = resp.status_code < 400 and bool(data.get("success"))
+        return {
+            "success": ok,
+            "closed": data.get("closed") if ok else 0,
+            "error": None if ok else "close_failed",
+        }
+    except Exception:
+        return {"success": False, "closed": 0, "error": "worker_unreachable"}
 
 
 @router.put("/browser-runtime/platform-preferences")
 def update_browser_platform_preferences(payload: Dict[str, str] = Body(...)):
     import json
+
+    from tools import project_browsers
     from tools.browser_provider_registry import runtime_data_root
-    if any(k not in {"douyin", "kuaishou", "xiaohongshu", "channels", "bilibili", "tiktok", "youtube"} or v not in {"auto", "chromium", "firefox"} for k, v in payload.items()):
-        raise HTTPException(status_code=400, detail="无效的浏览器偏好")
+
+    # creator_center 是「统一访问创作者中心」的全局浏览器偏好（默认 firefox），与平台发布偏好分开存同一个文件
+    allowed_platforms = {"douyin", "kuaishou", "xiaohongshu", "channels", "bilibili", "tiktok", "youtube", "creator_center"}
+
+    def _valid(value: str) -> bool:
+        text = str(value or "").strip()
+        lowered = text.lower()
+        if lowered == "auto":
+            return True
+        if lowered in {"chromium", "firefox"}:
+            # 选了引擎却没有该引擎的组件，启动时只会报错：保存时就拒绝
+            return bool(project_browsers.installed_browsers(lowered))
+        if lowered.startswith("browser:"):
+            identifier = text.split(":", 1)[1].strip()
+            entries = project_browsers.installed_browsers()
+            if any(item["id"] == identifier for item in entries):
+                return True
+            # 带版本号必须精确命中；只写 provider 时按 provider 匹配（与启动解析一致）
+            return "@" not in identifier and any(item["provider"] == identifier for item in entries)
+        return False
+
+    # 视频号的历史别名 tencent 统一存成 channels，避免两个键各说各话
+    normalized_payload: Dict[str, str] = {}
+    for key, value in (payload or {}).items():
+        platform_key = "channels" if str(key).strip().lower() == "tencent" else str(key).strip().lower()
+        normalized_payload[platform_key] = str(value or "").strip()
+
+    if any(k not in allowed_platforms or not _valid(v) for k, v in normalized_payload.items()):
+        raise HTTPException(
+            status_code=400,
+            detail="无效的浏览器偏好（只允许 auto / chromium / firefox / browser:<已安装组件ID>，且所选组件/引擎必须已安装）",
+        )
+    creator_before = _creator_browser_id() if "creator_center" in normalized_payload else None
     path = runtime_data_root() / "platform-browser-preferences.json"
     current = browser_platform_preferences()["preferences"]
-    current.update(payload)
+    if "channels" in normalized_payload:
+        current.pop("tencent", None)
+    current.update(normalized_payload)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(current), encoding="utf-8")
     temp.replace(path)
-    return {"success": True, "preferences": current}
+    creator_closed = None
+    if creator_before is not None and creator_before != _creator_browser_id():
+        creator_closed = _close_creator_center_sessions()
+    return {
+        "success": True,
+        "preferences": current,
+        "effective": project_browsers.effective_browsers_by_platform(),
+        "creatorCentersClosed": creator_closed,
+    }
+
+
+@router.get("/publish-policy", summary="读取发布策略（测试用开关）")
+def get_publish_policy():
+    from fastapi_app.services import publish_settings
+
+    return {"success": True, "settings": publish_settings.read_settings()}
+
+
+@router.put("/publish-policy", summary="设置发布策略：允许二次发布 / 发布后重置为待发布")
+def update_publish_policy(payload: Dict[str, Any] = Body(...)):
+    from fastapi_app.services import publish_settings
+
+    unknown = set(payload or {}) - set(publish_settings.DEFAULTS)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"未知的发布策略字段：{sorted(unknown)}")
+    if not payload:
+        raise HTTPException(status_code=400, detail="没有需要更新的字段")
+    return {"success": True, "settings": publish_settings.write_settings(payload)}
+
+
+# ── 素材存储位置（一个根目录 + 视频/图片/封面三个子目录，可指向局域网盘）──
+_STORAGE_MIGRATION: Dict[str, Any] = {"running": False, "root": "", "stage": "", "done": 0, "total": 0, "result": None, "error": ""}
+
+
+def _storage_summary() -> Dict[str, Any]:
+    from fastapi_app.core.config import settings
+    from fastapi_app.services import storage_locations
+
+    config = storage_locations.read_config()
+    roots = storage_locations.resolve_roots()
+    directories = {}
+    for slot, path in roots.items():
+        try:
+            directories[slot] = {
+                "path": str(path),
+                "exists": path.exists(),
+                "freeBytes": shutil.disk_usage(str(path)).free if path.exists() else None,
+            }
+        except OSError:
+            directories[slot] = {"path": str(path), "exists": False, "freeBytes": None}
+    return {
+        "success": True,
+        "root": config["root"],
+        "subdirs": config["subdirs"],
+        "directories": directories,
+        "configured": bool(config["root"]),
+        "updatedAt": config["updated_at"],
+        "legacyRoot": str(settings.VIDEO_FILES_DIR),
+        "migration": dict(_STORAGE_MIGRATION),
+    }
+
+
+@router.get("/storage-locations", summary="读取素材存储位置")
+def get_storage_locations():
+    return _storage_summary()
+
+
+@router.post("/storage-locations/probe", summary="检查目标根目录是否可写")
+def probe_storage_location(payload: Dict[str, str] = Body(...)):
+    from fastapi_app.services import storage_locations
+
+    root = str(payload.get("root") or "").strip()
+    if not root:
+        raise HTTPException(status_code=400, detail="请填写目标根目录")
+    return {"success": True, "probe": storage_locations.probe_root(root)}
+
+
+@router.put("/storage-locations", summary="更换素材根目录并迁移已有文件")
+def update_storage_locations(payload: Dict[str, Any] = Body(...), background_tasks: BackgroundTasks = None):
+    """更换素材根目录：先校验可写，再在后台把已有素材搬过去并回写数据库。
+
+    迁移期间接口立刻返回，进度用 GET /system/storage-locations 的 migration 字段查看。
+    """
+    from fastapi_app.services import storage_locations, storage_migration
+
+    root = str(payload.get("root") or "").strip()
+    if not root:
+        raise HTTPException(status_code=400, detail="请填写目标根目录")
+    if _STORAGE_MIGRATION["running"]:
+        raise HTTPException(status_code=409, detail="已有迁移正在进行，请等待完成")
+    subdirs = payload.get("subdirs") if isinstance(payload.get("subdirs"), dict) else None
+    probe = storage_locations.probe_root(root)
+    if not probe["writable"]:
+        raise HTTPException(status_code=400, detail=f"目标目录不可写：{probe.get('error') or root}")
+
+    _STORAGE_MIGRATION.update({"running": True, "root": root, "stage": "准备中", "done": 0, "total": 0, "result": None, "error": ""})
+
+    def _run() -> None:
+        from fastapi_app.db.session import main_db_pool
+
+        try:
+            def progress(message: str) -> None:
+                _STORAGE_MIGRATION["stage"] = message
+
+            with main_db_pool.get_connection() as db:
+                result = storage_migration.migrate_to_root(db, root, subdirs=subdirs, progress=progress)
+            _STORAGE_MIGRATION.update({"running": False, "stage": "完成", "result": result})
+        except Exception as exc:  # noqa: BLE001 - 迁移失败要落到状态里给前端看
+            logger.error(f"[Storage] 迁移失败: {exc}", exc_info=True)
+            _STORAGE_MIGRATION.update({"running": False, "stage": "失败", "error": str(exc)})
+
+    if background_tasks is not None:
+        background_tasks.add_task(_run)
+    else:  # pragma: no cover - 兜底：没有注入 BackgroundTasks 时同步执行
+        _run()
+    return {"success": True, "started": True, "root": root, "probe": probe, "migration": dict(_STORAGE_MIGRATION)}
+
+
+@router.put("/browser-runtime/backend-default", summary="设置默认浏览器后端")
+def update_browser_backend_default(backend: str = Body(..., embed=True)):
+    """切换全局默认浏览器后端（patchright / persona）。
+
+    落盘到 runtime-data/browser-backend-default.json，优先级高于进程环境里的
+    PRISM_BROWSER_BACKEND_DEFAULT，所以网页端切换后立刻生效，无需重启服务。
+    """
+    from fastapi_app.services.browser_runtime import set_browser_backend_override
+
+    try:
+        value = set_browser_backend_override(backend)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {
+        "success": True,
+        "backend": value,
+        "browserRuntimeInfo": _get_browser_runtime_info(),
+    }
 
 
 @router.post("/browser-runtime/install/{target}", summary="下载并安装浏览器组件")
@@ -418,6 +798,55 @@ async def set_browser_headless(headless: bool = Body(..., embed=True)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"写入 .env 失败: {str(e)}")
     return {"success": True, "headless": bool(headless), "restart_required": False}
+
+
+CELERY_CONCURRENCY_KEY = "PRISM_CELERY_CONCURRENCY"
+CELERY_CONCURRENCY_DEFAULT = 8
+CELERY_CONCURRENCY_MAX = 512
+
+
+def _read_celery_concurrency() -> int:
+    try:
+        from dotenv import dotenv_values
+        raw = (dotenv_values(_repo_root() / ".env") or {}).get(CELERY_CONCURRENCY_KEY)
+        return max(1, int(str(raw).strip())) if raw else CELERY_CONCURRENCY_DEFAULT
+    except (ValueError, TypeError, OSError):
+        return CELERY_CONCURRENCY_DEFAULT
+
+
+def _restart_celery_with_new_config() -> str | None:
+    """`pm2 restart` reuses the old command line, so recreate the app from the ecosystem file."""
+    root = _repo_root()
+    pm2 = root / "node_modules" / ".bin" / ("pm2.cmd" if os.name == "nt" else "pm2")
+    if not pm2.exists():
+        return "未找到 PM2，设置已保存，需手动重启 prism-celery"
+    env = {**os.environ, "PM2_HOME": str(root / "runtime-data" / "pm2")}
+    subprocess.run([str(pm2), "delete", "prism-celery"], cwd=str(root), env=env, capture_output=True, timeout=60, **hidden_process_kwargs())
+    result = subprocess.run([str(pm2), "start", str(root / "ecosystem.config.js"), "--only", "prism-celery", "--update-env"],
+                            cwd=str(root), env=env, capture_output=True, text=True, timeout=120, **hidden_process_kwargs())
+    if result.returncode != 0:
+        return (result.stderr or result.stdout or "PM2 启动失败").strip()[-500:]
+    return None
+
+
+@router.get("/celery-concurrency", summary="获取发布任务并发数")
+async def get_celery_concurrency():
+    """Celery worker 同时执行的任务数（线程数）。"""
+    return {"success": True, "concurrency": _read_celery_concurrency(), "max": CELERY_CONCURRENCY_MAX}
+
+
+@router.put("/celery-concurrency", summary="设置发布任务并发数")
+async def set_celery_concurrency(concurrency: int = Body(..., embed=True)):
+    """写入 .env 并按新并发数重建 prism-celery；正在执行的任务会被中断后由 broker 重新投递。"""
+    if not 1 <= concurrency <= CELERY_CONCURRENCY_MAX:
+        raise HTTPException(status_code=400, detail=f"并发数需在 1–{CELERY_CONCURRENCY_MAX} 之间")
+    try:
+        from dotenv import set_key
+        set_key(str(_repo_root() / ".env"), CELERY_CONCURRENCY_KEY, str(concurrency), quote_mode="never")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"写入 .env 失败: {str(e)}")
+    error = await asyncio.to_thread(_restart_celery_with_new_config)
+    return {"success": error is None, "concurrency": concurrency, "restarted": error is None, "error": error}
 
 
 @router.get("/douyin-login-mode", summary="获取抖音登录模式")
@@ -615,7 +1044,7 @@ async def system_health_check():
         # 检查浏览器（通过 Automation Worker）
         try:
             import httpx
-            resp = httpx.get("http://127.0.0.1:7001/health", timeout=3.0)
+            resp = httpx.get(_automation_worker_url("/health"), timeout=3.0)
             resp.raise_for_status()
             health_status["browser"] = "healthy" if resp.json().get("status") == "ok" else "unhealthy"
         except Exception:
@@ -659,7 +1088,7 @@ async def automation_worker_health():
         import httpx
 
         async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get("http://127.0.0.1:7001/health")
+            resp = await client.get(_automation_worker_url("/health"))
             resp.raise_for_status()
             return resp.json()
     except Exception as e:
@@ -677,7 +1106,7 @@ async def automation_worker_debug_playwright(headless: bool = True):
         import httpx
 
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get("http://127.0.0.1:7001/debug/playwright", params={"headless": headless})
+            resp = await client.get(_automation_worker_url("/debug/playwright"), params={"headless": headless})
             if resp.status_code >= 400:
                 # 尽量透传 Worker 的报错
                 try:
@@ -879,7 +1308,7 @@ async def run_self_check():
         # 检查 Automation Worker
         try:
             import httpx
-            resp = httpx.get("http://127.0.0.1:7001/health", timeout=3.0)
+            resp = httpx.get(_automation_worker_url("/health"), timeout=3.0)
             if resp.status_code != 200:
                 issues.append("Automation Worker 不可用")
         except Exception:
@@ -998,6 +1427,25 @@ async def view_logs(lines: int = 100):
         raise HTTPException(status_code=500, detail=f"获取日志失败: {str(e)}")
 
 
+# ========== Docker 容器控制 ==========
+# 实现放在 services/docker_stack.py；这里只做兼容转发，历史调用点与测试
+# 仍可用 _docker_* 这组名字。
+
+from fastapi_app.services import docker_stack as _docker_stack
+
+_DOCKER_SERVICE_ALIASES = _docker_stack.SERVICE_ALIASES
+_DOCKER_RESTART_ORDER = _docker_stack.RESTART_ORDER
+_docker_available = _docker_stack.docker_available
+_docker_request = _docker_stack._request
+_docker_compose_project = _docker_stack.compose_project
+_docker_rows = _docker_stack._rows
+_docker_service_of = _docker_stack.service_of
+_docker_container_for = _docker_stack.container_for
+_docker_restart_service = _docker_stack.restart_service
+_docker_status_payload = _docker_stack.status_payload
+_docker_fallback = _docker_stack.fallback
+
+
 # ========== PM2 进程控制 ==========
 
 import aiohttp
@@ -1038,12 +1486,20 @@ async def call_pm2_api(endpoint: str, method: str = "GET") -> Dict[str, Any]:
                 "electron_mode": True,
                 "detail": "PM2 HTTP API 在打包版本中不可用,进程由 Electron 主进程管理"
             }
-        else:
-            # 在非 Electron 环境中，返回真实错误
-            raise HTTPException(
-                status_code=503,
-                detail=f"无法连接到 PM2 (http://127.0.0.1:7002): {str(e)}"
-            )
+
+        # 源码部署没有外部 PM2 HTTP API，改由仓库自带的 pm2 CLI 执行，
+        # 让网页版设置里的启动/停止/重启按钮可用。
+        local = _local_pm2_fallback(endpoint, method)
+        if local is not None:
+            return local
+        # Docker 栈里没有 PM2，容器由 compose 托管：走 Docker Engine API。
+        docker = _docker_fallback(endpoint, method)
+        if docker is not None:
+            return docker
+        raise HTTPException(
+            status_code=503,
+            detail=f"无法连接到 PM2（{PM2_API_URL}）；本地 pm2 CLI 与 Docker Engine API 均不可用"
+        )
 
 
 @router.get("/pm2/status", summary="获取 PM2 服务状态")
@@ -1115,6 +1571,7 @@ async def clear_video_data():
             video_dir.mkdir(parents=True, exist_ok=True)
 
         # 清理数据库中的视频分析数据（如果表存在）
+        # main_db_pool = 当前工作区 settings.DATABASE_PATH，与 /analytics 读写同一个库。
         try:
             from fastapi_app.db.session import main_db_pool
             with main_db_pool.get_connection() as conn:
@@ -1130,15 +1587,112 @@ async def clear_video_data():
 
                 conn.commit()
         except Exception as db_error:
-            # 数据库清理失败不应阻止文件清理
-            logger.warning(f"数据库清理失败（可忽略）: {db_error}")
+            # 不再吞掉：否则前端提示"已清理"而分析数据其实还在
+            logger.error(f"数据库视频分析数据清理失败: {db_error}")
+            raise HTTPException(status_code=500, detail=f"清理失败: 视频文件已清理，但数据库视频分析数据未清理: {db_error}")
 
         return {
             "status": "success",
             "message": "所有视频数据已清理"
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清理失败: {str(e)}")
+
+
+def _clear_tables_in_db(db_path: Path, tables: list[str]) -> dict[str, int]:
+    """Delete all rows from existing tables in one transaction and return per-table counts."""
+    import sqlite3
+
+    deleted: dict[str, int] = {}
+    if not db_path.exists():
+        return deleted
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        for tbl in tables:
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (tbl,))
+            if cur.fetchone():
+                cur.execute(f"DELETE FROM {tbl}")
+                deleted[tbl] = int(cur.rowcount or 0)
+        conn.commit()
+    finally:
+        conn.close()
+    return deleted
+
+
+@router.post("/clear-analytics-data", summary="全量清空数据中心数据（视频+图文）")
+async def clear_analytics_data():
+    """清空当前工作区数据中心的全部视频分析、历史趋势与公众号图文数据（不动本地素材文件与账号）。"""
+    from fastapi_app.core.config import settings
+
+    tables = [
+        "analytics_history",
+        "video_analytics",
+        "wechat_mp_sources",
+    ]
+    try:
+        deleted = _clear_tables_in_db(Path(settings.DATABASE_PATH), tables)
+        total = sum(deleted.values())
+        return {
+            "status": "success",
+            "message": f"数据中心数据已全量清空（共删除 {total} 条记录）",
+            "deleted": deleted,
+            "total": total,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清空数据中心数据失败: {str(e)}")
+
+
+@router.post("/clear-official-data", summary="全量清空官方创作者中心数据")
+async def clear_official_data():
+    """清空当前工作区的官方创作者中心数据（作品明细、日趋势、账号汇总、采集日志与商业快照）。"""
+    from fastapi_app.core.config import settings
+
+    tables = [
+        "official_media_works",
+        "official_media_daily",
+        "official_media_accounts",
+        "official_media_runs",
+        "official_data_snapshots",
+    ]
+    try:
+        deleted = _clear_tables_in_db(Path(settings.DATABASE_PATH), tables)
+        total = sum(deleted.values())
+        return {
+            "status": "success",
+            "message": f"官方创作者中心数据已全量清空（共删除 {total} 条记录）",
+            "deleted": deleted,
+            "total": total,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清空官方创作者中心数据失败: {str(e)}")
+
+
+@router.post("/clear-sentiment-data", summary="全量清空舆情数据")
+async def clear_sentiment_data():
+    """清空当前工作区的舆情数据（舆情明细、评论区深挖、回收站、巡检计划与监控主题）。"""
+    from fastapi_app.core.config import settings
+
+    tables = [
+        "sentiment_comments",
+        "sentiment_item_trash",
+        "sentiment_items",
+        "sentiment_topic_watch",
+        "sentiment_topics",
+    ]
+    try:
+        deleted = _clear_tables_in_db(Path(settings.DATABASE_PATH), tables)
+        total = sum(deleted.values())
+        return {
+            "status": "success",
+            "message": f"舆情数据已全量清空（共删除 {total} 条记录）",
+            "deleted": deleted,
+            "total": total,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清空舆情数据失败: {str(e)}")
 
 
 # ========== 账号数据一致性清理 ==========
@@ -1243,3 +1797,243 @@ async def diagnostic_paths():
         "status": "success",
         "data": paths_info
     }
+
+
+class RemoteDesktopPasswordInput(BaseModel):
+    password: str = Field(default="", max_length=8, repr=False)
+
+
+class RemoteDesktopBotLanInput(BaseModel):
+    enabled: bool = False
+
+
+@router.get("/remote-desktop", summary="读取 Docker 远程桌面状态")
+def get_remote_desktop(request: Request):
+    """把入口地址换成调用方实际使用的主机，局域网访问才不会拿到 127.0.0.1。"""
+    from urllib.parse import urlparse, urlunparse
+    from fastapi_app.services.remote_desktop import desktop_status, is_lan_host
+
+    data = desktop_status()
+    try:
+        url = urlparse(data["url"])
+        # 反向代理会带上实际访问的主机名，优先用它
+        forwarded = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        host = forwarded.split(":")[0] or (request.url.hostname or "")
+        if is_lan_host(host) and host not in {"127.0.0.1", "localhost", "::1"} \
+                and url.hostname in {"127.0.0.1", "localhost", "::1"}:
+            data["url"] = urlunparse(url._replace(netloc=f"{host}:{url.port or 16080}"))
+    except ValueError:
+        pass
+    return {"success": True, "data": data}
+
+
+@router.put("/remote-desktop", summary="设置 Docker 远程桌面密码")
+def put_remote_desktop(payload: RemoteDesktopPasswordInput, request: Request):
+    """只允许本机或局域网控制台改密码；局域网入口同样需要能设置密码。"""
+    from urllib.parse import urlparse
+    from fastapi_app.services.remote_desktop import save_desktop_password, is_lan_host
+
+    origin = request.headers.get("origin")
+    if origin and not is_lan_host(urlparse(origin).hostname or ""):
+        raise HTTPException(403, "仅允许从本机或局域网控制台修改桌面设置")
+    try:
+        data = save_desktop_password(payload.password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"success": True, "data": data}
+
+
+@router.put("/remote-desktop/bot-lan", summary="开关内置电脑的局域网访问")
+def put_remote_desktop_bot_lan(payload: RemoteDesktopBotLanInput, request: Request):
+    """只记录意愿，不改监听地址。
+
+    Hermes bot 1-4 的宿主端口绑定在容器创建时固定（compose 的
+    PRISM_BOT_DESKTOP_BIND），运行中改不了。这里写 settings.json 供设置页回显，
+    并明确告诉调用方：改绑定要重建那四个容器。
+    """
+    from urllib.parse import urlparse
+    from fastapi_app.services.remote_desktop import set_bot_lan, is_lan_host
+
+    origin = request.headers.get("origin")
+    if origin and not is_lan_host(urlparse(origin).hostname or ""):
+        raise HTTPException(403, "仅允许从本机或局域网控制台修改桌面设置")
+    try:
+        data = set_bot_lan(payload.enabled)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {
+        "success": True,
+        "data": data,
+        "requires_recreate": True,
+        "detail": "端口绑定在容器创建时固定；要让改动生效需重建 hermes-bot-1..4。",
+    }
+
+
+class PublicAccessInput(BaseModel):
+    enabled: bool = False
+
+
+def _cms_runtime_dir() -> Path:
+    root = Path(__file__).resolve().parents[4]
+    return Path(os.environ.get("PRISM_RUNTIME_DATA_DIR") or (root / "runtime-data")) / "cms"
+
+
+def _read_cms_public_state() -> Dict[str, Any]:
+    import json  # noqa: PLC0415
+
+    cms_dir = _cms_runtime_dir()
+    cfg_file = cms_dir / "config.json"
+    pub_file = cms_dir / "public.json"
+    cfg: Dict[str, Any] = {}
+    pub: Dict[str, Any] = {}
+    try:
+        if cfg_file.is_file():
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    try:
+        if pub_file.is_file():
+            pub = json.loads(pub_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pub = {}
+    enabled = bool(cfg.get("publicEnabled"))
+    url = pub.get("url") if enabled and isinstance(pub.get("url"), str) and pub.get("url").startswith("https://") else None
+    return {
+        "enabled": enabled,
+        "connected": bool(url),
+        "public_url": url,
+        "updated_at": pub.get("updatedAt") if url else None,
+        "temporary": bool(pub.get("temporary", True)) if url else True,
+        "mode": pub.get("mode") or ("production" if os.environ.get("PRISM_RUNTIME_MODE") == "production" else "development"),
+    }
+
+
+@router.get("/public-access", summary="查询 CMS 公网访问开关与实时隧道地址")
+def get_public_access():
+    return {"success": True, "data": _read_cms_public_state()}
+
+
+@router.put("/public-access", summary="开启或关闭 CMS 公网访问隧道")
+def put_public_access(payload: PublicAccessInput):
+    import json  # noqa: PLC0415
+
+    cms_dir = _cms_runtime_dir()
+    cms_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = cms_dir / "config.json"
+    cfg: Dict[str, Any] = {}
+    try:
+        if cfg_file.is_file():
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    cfg["securityReminder"] = cfg.get("securityReminder", True)
+    cfg["publicEnabled"] = bool(payload.enabled)
+    tmp = cfg_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cfg_file)
+    return {"success": True, "data": _read_cms_public_state()}
+
+
+def _delete_tables_safe(tables: list[str]) -> dict[str, int]:
+    import sqlite3
+    from fastapi_app.core.config import settings
+
+    deleted: dict[str, int] = {}
+    conn = sqlite3.connect(str(settings.DATABASE_PATH))
+    try:
+        cur = conn.cursor()
+        for tbl in tables:
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (tbl,))
+            if cur.fetchone():
+                cur.execute(f"DELETE FROM {tbl}")
+                deleted[tbl] = int(cur.rowcount or 0)
+        conn.commit()
+    finally:
+        conn.close()
+    return deleted
+
+
+@router.post("/clear-collect-history", summary="清空采集记录与同步日志")
+async def clear_collect_history():
+    """清空所有采集运行记录、同步日志与商业查询快照（保留已采集作品与账号登录态）。"""
+    try:
+        deleted = _delete_tables_safe(
+            [
+                "official_media_runs",
+                "official_data_snapshots",
+                "analytics_history",
+                "sentiment_crawl_jobs",
+            ]
+        )
+        total = sum(deleted.values())
+        return {
+            "status": "success",
+            "message": f"已清空采集记录（共删除 {total} 条记录）",
+            "deleted": deleted,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清空采集记录失败: {str(e)}")
+
+
+@router.post("/clear-all-collected-data", summary="一键清空全部已采集数据")
+async def clear_all_collected_data():
+    """一键清空官方数据中台、数据中心与舆情控制中台的全部已采集数据（保留登录态与本地素材文件）。"""
+    try:
+        deleted = _delete_tables_safe(
+            [
+                "official_media_works",
+                "official_media_daily",
+                "official_media_accounts",
+                "official_media_runs",
+                "official_data_snapshots",
+                "video_analytics",
+                "analytics_history",
+                "wechat_mp_articles",
+                "sentiment_comments",
+                "sentiment_item_trash",
+                "sentiment_items",
+                "sentiment_topics",
+            ]
+        )
+        total = sum(deleted.values())
+        return {
+            "status": "success",
+            "message": f"已一键清空全部采集数据（共删除 {total} 条记录）",
+            "deleted": deleted,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清空全部采集数据失败: {str(e)}")
+
+
+@router.post("/clear-account-data", summary="清空账号统计与商业登录数据")
+async def clear_account_data():
+    """清空账号统计、日趋势汇总及商业平台（蒲公英/星图/巨量/花火）登录态。"""
+    from pathlib import Path
+    from fastapi_app.core.config import settings
+
+    try:
+        deleted = _delete_tables_safe(
+            [
+                "official_media_accounts",
+                "official_media_daily",
+                "analytics_history",
+            ]
+        )
+        cleared_files = 0
+        cookie_dir = Path(settings.COOKIE_FILES_DIR)
+        if cookie_dir.exists():
+            for p in cookie_dir.glob("commercial_*.json"):
+                try:
+                    p.unlink()
+                    cleared_files += 1
+                except Exception:
+                    pass
+        total = sum(deleted.values())
+        return {
+            "status": "success",
+            "message": f"已清空账号数据（删除 {total} 条统计记录，清理 {cleared_files} 份商业登录态）",
+            "deleted": deleted,
+            "cleared_commercial_sessions": cleared_files,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清空账号数据失败: {str(e)}")

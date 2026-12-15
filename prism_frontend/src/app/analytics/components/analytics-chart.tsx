@@ -1,136 +1,183 @@
 "use client"
 
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Area, AreaChart } from 'recharts'
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts"
+import { BarChart3 } from "lucide-react"
+
+import { AggregatedChartBucket, ChartVisualMode } from "../types"
+import { formatCompactNumber, formatExactNumber } from "../lib/analytics-metrics"
 
 interface AnalyticsChartProps {
-    data: Array<any>
-    dataKey?: string
-    color?: string
-    title?: string
+  data: AggregatedChartBucket[]
+  dataKey: "playCount" | "likeCount" | "commentCount" | "collectCount" | "videoCount"
+  title: string
+  unit?: string
+  visualMode?: ChartVisualMode
 }
 
-export function AnalyticsChart({ data, dataKey = "playCount", color = "#ffffff", title = "数据" }: AnalyticsChartProps) {
-    if (!data || data.length === 0) {
-        return (
-            <div className="h-[350px] flex items-center justify-center text-muted-foreground border border-dashed border-border/70 rounded-xl bg-gradient-to-br from-foreground/[0.02] to-transparent">
-                <div className="text-center space-y-3">
-                    <div className="w-16 h-16 mx-auto rounded-full bg-black flex items-center justify-center">
-                        <svg className="w-8 h-8 text-foreground/30" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
-                        </svg>
-                    </div>
-                    <div>
-                        <p className="text-base font-medium text-muted-foreground">暂无趋势数据</p>
-                        <p className="text-sm text-foreground/30 mt-1">请尝试调整筛选条件或采集数据</p>
-                    </div>
-                </div>
-            </div>
-        )
-    }
+interface CustomTooltipProps {
+  active?: boolean
+  payload?: Array<{ payload: AggregatedChartBucket; value: number }>
+  dataKey: AnalyticsChartProps["dataKey"]
+  title: string
+  unit: string
+}
 
-    const formatValue = (value: number) => {
-        if (value >= 10000) {
-            return (value / 10000).toFixed(1) + 'w'
-        }
-        if (value >= 1000) {
-            return (value / 1000).toFixed(1) + 'k'
-        }
-        return value.toLocaleString()
-    }
+function ChartTooltipContent({ active, payload, dataKey, title, unit }: CustomTooltipProps) {
+  if (!active || !payload || payload.length === 0) return null
+  const bucket = payload[0]?.payload
+  if (!bucket) return null
 
-    const maxValue = Math.max(...data.map(d => d[dataKey] || 0))
-    const minValue = Math.min(...data.map(d => d[dataKey] || 0))
+  return (
+    <div className="min-w-[190px] border border-border bg-black/95 px-3 py-2.5 text-xs shadow-2xl">
+      <div className="mb-2 flex items-center justify-between gap-3 border-b border-border/70 pb-1.5">
+        <span className="font-terminal text-[11px] font-medium text-foreground">
+          {bucket.fullLabel}
+        </span>
+        <span className="font-terminal text-[10px] tabular-nums text-muted-foreground">
+          {bucket.videoCount} 条作品
+        </span>
+      </div>
 
+      <div className="flex items-baseline justify-between gap-4 py-0.5">
+        <span className="text-muted-foreground">{title}</span>
+        <span className="font-terminal text-sm font-semibold tabular-nums text-foreground">
+          {formatExactNumber(bucket[dataKey])}
+          {unit ? <span className="ml-0.5 text-[10px] font-normal text-muted-foreground">{unit}</span> : null}
+        </span>
+      </div>
+
+      <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 border-t border-border/60 pt-2 text-[11px] tabular-nums">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground">播放</span>
+          <span className="text-foreground/90">
+            {bucket.playsCoveredCount > 0 ? formatCompactNumber(bucket.playCount) : "未取得"}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground">点赞</span>
+          <span className="text-foreground/90">{formatCompactNumber(bucket.likeCount)}</span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground">评论</span>
+          <span className="text-foreground/90">{formatCompactNumber(bucket.commentCount)}</span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground">收藏</span>
+          <span className="text-foreground/90">{formatCompactNumber(bucket.collectCount)}</span>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function AnalyticsChart({
+  data,
+  dataKey = "playCount",
+  title = "数据",
+  unit = "",
+  visualMode = "area",
+}: AnalyticsChartProps) {
+  if (!data || data.length === 0) {
     return (
-        <ResponsiveContainer width="100%" height={350}>
-            <AreaChart
-                data={data}
-                margin={{ top: 10, right: 10, left: 0, bottom: 0 }}
-            >
-                <defs>
-                    <linearGradient id={`gradient-${dataKey}`} x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor={color} stopOpacity={0.25} />
-                        <stop offset="95%" stopColor={color} stopOpacity={0.01} />
-                    </linearGradient>
-                </defs>
-
-                <CartesianGrid
-                    strokeDasharray="3 3"
-                    stroke="rgba(255,255,255,0.06)"
-                    vertical={false}
-                />
-
-                <XAxis
-                    dataKey="date"
-                    stroke="rgba(255,255,255,0.4)"
-                    fontSize={12}
-                    tickLine={false}
-                    axisLine={{ stroke: 'rgba(255,255,255,0.1)' }}
-                    dy={8}
-                    tickFormatter={(value) => {
-                        const date = new Date(value)
-                        return `${date.getMonth() + 1}/${date.getDate()}`
-                    }}
-                />
-
-                <YAxis
-                    stroke="rgba(255,255,255,0.4)"
-                    fontSize={12}
-                    tickLine={false}
-                    axisLine={false}
-                    tickFormatter={formatValue}
-                    dx={-10}
-                    domain={[0, 'auto']}
-                />
-
-                <Tooltip
-                    contentStyle={{
-                        backgroundColor: 'rgba(10, 10, 10, 0.95)',
-                        border: '1px solid rgba(255, 255, 255, 0.1)',
-                        borderRadius: '12px',
-                        color: '#fff',
-                        boxShadow: '0 8px 32px rgba(0,0,0,0.6)',
-                        backdropFilter: 'blur(12px)',
-                        padding: '12px'
-                    }}
-                    itemStyle={{
-                        color: color,
-                        fontSize: '13px',
-                        fontWeight: '600'
-                    }}
-                    labelStyle={{
-                        color: 'rgba(255, 255, 255, 0.7)',
-                        marginBottom: '6px',
-                        fontSize: '12px'
-                    }}
-                    formatter={(value: number) => [
-                        formatValue(value),
-                        title
-                    ]}
-                    labelFormatter={(label) => {
-                        const date = new Date(label)
-                        return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
-                    }}
-                />
-
-                <Area
-                    type="monotone"
-                    dataKey={dataKey}
-                    stroke={color}
-                    strokeWidth={2.5}
-                    fill={`url(#gradient-${dataKey})`}
-                    dot={false}
-                    activeDot={{
-                        r: 5,
-                        strokeWidth: 2,
-                        stroke: color,
-                        fill: '#fff',
-                        style: { filter: `drop-shadow(0 0 4px ${color})` }
-                    }}
-                    animationDuration={1000}
-                    animationEasing="ease-out"
-                />
-            </AreaChart>
-        </ResponsiveContainer>
+      <div className="flex h-[320px] items-center justify-center border border-dashed border-border bg-black/40">
+        <div className="space-y-2 text-center">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center border border-border bg-card">
+            <BarChart3 className="h-5 w-5 text-muted-foreground" />
+          </div>
+          <p className="text-sm font-medium text-foreground/80">暂无趋势数据</p>
+          <p className="text-xs text-muted-foreground">请尝试调整时间范围、平台或账号筛选条件</p>
+        </div>
+      </div>
     )
+  }
+
+  const formatAxisValue = (value: number) => {
+    if (value >= 100000000) return `${(value / 100000000).toFixed(1)}亿`
+    if (value >= 10000) return `${(value / 10000).toFixed(1)}w`
+    if (value >= 1000) return `${(value / 1000).toFixed(1)}k`
+    return String(value)
+  }
+
+  const commonAxis = (
+    <>
+      <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.08)" vertical={false} />
+      <XAxis
+        dataKey="label"
+        stroke="rgba(255,255,255,0.45)"
+        fontSize={11}
+        tickLine={false}
+        axisLine={{ stroke: "rgba(255,255,255,0.14)" }}
+        dy={6}
+        minTickGap={26}
+      />
+      <YAxis
+        stroke="rgba(255,255,255,0.45)"
+        fontSize={11}
+        tickLine={false}
+        axisLine={false}
+        tickFormatter={formatAxisValue}
+        width={54}
+        domain={[0, "auto"]}
+      />
+      <Tooltip
+        cursor={{ stroke: "rgba(255,255,255,0.28)", strokeWidth: 1, fill: "rgba(255,255,255,0.04)" }}
+        content={<ChartTooltipContent dataKey={dataKey} title={title} unit={unit} />}
+      />
+    </>
+  )
+
+  const effectiveMode: ChartVisualMode = data.length <= 1 ? "bar" : visualMode
+
+  return (
+    <div className="h-[320px] w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        {effectiveMode === "bar" ? (
+          <BarChart data={data} margin={{ top: 10, right: 12, left: 0, bottom: 2 }}>
+            {commonAxis}
+            <Bar
+              dataKey={dataKey}
+              fill="rgba(255,255,255,0.88)"
+              maxBarSize={28}
+              animationDuration={450}
+            />
+          </BarChart>
+        ) : (
+          <AreaChart data={data} margin={{ top: 10, right: 12, left: 0, bottom: 2 }}>
+            <defs>
+              <linearGradient id={`prism-area-${dataKey}`} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#ffffff" stopOpacity={0.22} />
+                <stop offset="100%" stopColor="#ffffff" stopOpacity={0.01} />
+              </linearGradient>
+            </defs>
+            {commonAxis}
+            <Area
+              type="monotone"
+              dataKey={dataKey}
+              stroke="#ffffff"
+              strokeWidth={1.75}
+              fill={`url(#prism-area-${dataKey})`}
+              dot={data.length <= 16 ? { r: 2.5, fill: "#000000", stroke: "#ffffff", strokeWidth: 1.5 } : false}
+              activeDot={{
+                r: 4.5,
+                strokeWidth: 2,
+                stroke: "#ffffff",
+                fill: "#000000",
+              }}
+              animationDuration={450}
+            />
+          </AreaChart>
+        )}
+      </ResponsiveContainer>
+    </div>
+  )
 }

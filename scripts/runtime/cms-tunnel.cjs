@@ -8,7 +8,11 @@ const { locations, readJson, writeJson, runtimeMode } = require('./cms-gateway.c
 async function main() {
   const dirs = locations(); const config = readJson(path.join(dirs.cms, 'config.json'));
   if (!config.publicEnabled) return;
-  if (!readJson(path.join(dirs.cms, 'auth.json')).hash) throw new Error('Configure a CMS password before enabling public access');
+  // 网关是免密模式（无 auth.json 也自动发放会话），不再用密码存在与否阻断隧道；
+  // 只有显式要求密码（config.passwordRequired）时才强制先设密码。
+  if (config.passwordRequired && !readJson(path.join(dirs.cms, 'auth.json')).hash) {
+    throw new Error('Configure a CMS password before enabling public access');
+  }
   const binary = path.join(dirs.data, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
   if (!fs.existsSync(binary)) {
     const assetName = { 'win32-x64': 'cloudflared-windows-amd64.exe', 'darwin-x64': 'cloudflared-darwin-amd64.tgz',
@@ -32,17 +36,37 @@ async function main() {
   writeJson(stateFile, { url: null, mode: runtimeMode(), pid: process.pid });
   // An empty dedicated config prevents an unrelated user's Cloudflare config from taking over.
   const emptyConfig = path.join(dirs.cms, 'cloudflared.yml'); fs.writeFileSync(emptyConfig, '{}\n');
-  const child = spawn(binary, ['tunnel', '--config', emptyConfig, '--no-autoupdate', '--url', `http://127.0.0.1:${process.env.PRISM_CMS_PORT || 8441}`, '--protocol', 'http2'],
-    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  const report = chunk => {
-    const text = chunk.toString(); const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/);
-    if (match) writeJson(stateFile, { url: match[0], mode: runtimeMode(), pid: process.pid, temporary: true, updatedAt: new Date().toISOString() });
-    process.stdout.write(text);
-  };
-  child.stdout.on('data', report); child.stderr.on('data', report);
+  // Cloudflare 的 quick tunnel 分配对同一出口 IP 有速率限制，失败时返回 429 直接退出；
+  // 这里按退避重试，避免 UI 永远停在「隧道启动中」。
+  const startOnce = () => new Promise(resolve => {
+    const child = spawn(binary, ['tunnel', '--config', emptyConfig, '--no-autoupdate', '--url', `http://127.0.0.1:${process.env.PRISM_CMS_PORT || 8441}`, '--protocol', 'http2'],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let url = null;
+    const report = chunk => {
+      const text = chunk.toString(); const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/);
+      if (match && !url) {
+        url = match[0];
+        writeJson(stateFile, { url, mode: runtimeMode(), pid: process.pid, temporary: true, updatedAt: new Date().toISOString() });
+      }
+      process.stdout.write(text);
+    };
+    child.stdout.on('data', report); child.stderr.on('data', report);
+    const stop = () => { child.kill(); resolve({ url, stopped: true }); };
+    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stop);
+    child.once('error', error => { console.error(error.message); resolve({ url, code: 1 }); });
+    child.once('exit', code => resolve({ url, code: code ?? 1 }));
+  });
   const clear = () => { if (readJson(stateFile).pid === process.pid) writeJson(stateFile, { url: null, mode: runtimeMode() }); };
-  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { clear(); child.kill(); setTimeout(() => process.exit(0), 500); });
-  child.once('error', error => { clear(); console.error(error.message); process.exitCode = 1; });
-  child.once('exit', code => { clear(); process.exitCode = code || 1; });
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { clear(); setTimeout(() => process.exit(0), 500); });
+  const attempts = Math.max(1, Number(process.env.PRISM_TUNNEL_ATTEMPTS || 8));
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const result = await startOnce();
+    if (result.stopped) return;
+    if (result.url) { process.exitCode = 0; return; }
+    if (attempt === attempts) { clear(); console.error(`public tunnel gave up after ${attempts} attempts`); process.exitCode = 1; return; }
+    const wait = Math.min(30000, 5000 * attempt);
+    console.error(`public tunnel attempt ${attempt} failed (exit ${result.code}), retrying in ${Math.round(wait / 1000)}s`);
+    await new Promise(done => setTimeout(done, wait));
+  }
 }
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });

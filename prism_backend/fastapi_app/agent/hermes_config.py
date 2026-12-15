@@ -13,6 +13,9 @@ from threading import Lock
 from typing import Any, Dict, Iterable, Optional
 
 import yaml
+import hashlib
+
+from .content_protection import merge_deny_patterns
 
 
 _CONFIG_LOCK = Lock()
@@ -23,6 +26,49 @@ _RUNTIME_DISPLAY_DEFAULTS = {
 _RUNTIME_DASHBOARD_DEFAULTS = {
     "theme": "mono",
 }
+
+
+def isolate_embedded_messaging(home: Path) -> bool:
+    """Keep local CLI execution separate from dedicated messaging gateways.
+
+    Preserve model, MCP, skills and all other runtime settings. Backup original
+    private bytes locally; never mutate Hermes Desktop's install/home.
+    """
+    path = home / 'config.yaml'
+    roots=(get_repo_root().resolve(),get_source_repo_root().resolve())
+    if not any(path.resolve().is_relative_to(root) for root in roots):
+        raise ValueError('Embedded Hermes home must remain project-owned')
+    if not path.is_file():return False
+    original = path.read_bytes()
+    config = yaml.safe_load(original.decode('utf-8')) or {}
+    if not isinstance(config,dict):raise ValueError('Invalid embedded Hermes configuration')
+    known = {'telegram','discord','slack','whatsapp','dingtalk','webhook','api_server','wecom',
+             'email','matrix','signal','mattermost','msgraph_webhook','feishu'}
+    current = config.get('platforms') or {}
+    gateway = config.get('gateway') or {}
+    gateway = gateway if isinstance(gateway,dict) else {}
+    gateway_platforms = gateway.get('platforms') or {}
+    names = known | set(current) | set(gateway_platforms)
+    changed = False
+    for mapping in (current,gateway_platforms):
+        for name in names:
+            entry = mapping.get(name)
+            if not isinstance(entry,dict):entry={}
+            if entry.get('enabled') is not False:changed=True
+            mapping[name]={**entry,'enabled':False}
+    if not changed:return False
+    config['platforms']=current;gateway['platforms']=gateway_platforms;config['gateway']=gateway
+    backup_root=get_source_repo_root()/'runtime-data/private-backups/hermes-embedded-config'
+    backup_root.mkdir(parents=True,exist_ok=True)
+    backup=backup_root/(hashlib.sha256(original).hexdigest()+'.yaml')
+    if not backup.exists():backup.write_bytes(original)
+    temporary=path.with_name(path.name+'.isolation-'+os.urandom(6).hex())
+    try:
+        temporary.write_text(yaml.safe_dump(config,allow_unicode=True,sort_keys=False),encoding='utf-8')
+        temporary.chmod(0o600);os.replace(temporary,path)
+    finally:
+        if temporary.exists():temporary.unlink()
+    return True
 
 
 def _resolve_env_path(*keys: str) -> Optional[Path]:
@@ -45,8 +91,36 @@ def get_backend_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _runtime_manifest_environment() -> Dict[str, Any]:
+    """Read only project-owned runtime paths, never the desktop install's config."""
+    data = Path(os.getenv("PRISM_RUNTIME_DATA_DIR", str(get_repo_root() / "runtime-data")))
+    try:
+        payload = json.loads((data / "runtime-manifest.json").read_text(encoding="utf-8"))
+        environment = payload.get("environment", {})
+        return environment if isinstance(environment, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _runtime_setting(name: str) -> str:
+    inherited = str(os.getenv(name) or "").strip()
+    recorded = str(_runtime_manifest_environment().get(name) or "").strip()
+    if name == "PRISM_HERMES_SOURCE" and inherited and recorded:
+        # A managed snapshot upgrade must not be masked by the old PM2 source
+        # environment. Non-default user overrides retain their usual priority.
+        old = get_repo_root() / "tools" / "hermes-agent"
+        versions = get_repo_root() / "runtime-data" / "components" / "hermes-agent" / "versions"
+        try:
+            inherited_path = Path(inherited).resolve()
+            if (inherited_path == old.resolve() or inherited_path.is_relative_to(versions.resolve())) and Path(recorded).resolve().is_relative_to(versions.resolve()):
+                return recorded
+        except (OSError, ValueError):
+            pass
+    return inherited or recorded
+
+
 def get_prismenv_root() -> Path:
-    raw_override = (os.getenv("PRISM_HERMES_PYTHON") or "").strip()
+    raw_override = _runtime_setting("PRISM_HERMES_PYTHON")
     override = Path(raw_override).expanduser().absolute() if raw_override else None
     if override is not None and override.exists():
         # Do not resolve the executable symlink: venv/bin/python commonly points
@@ -78,7 +152,7 @@ def get_workspace_root() -> Path:
 
 
 def get_hermes_source_path() -> Path:
-    return Path(os.environ.get("PRISM_HERMES_SOURCE", get_repo_root() / "tools" / "hermes-agent"))
+    return Path(_runtime_setting("PRISM_HERMES_SOURCE") or get_repo_root() / "tools" / "hermes-agent")
 
 
 def _normalize_path_key(raw: object) -> Optional[str]:
@@ -139,7 +213,14 @@ def get_hermes_dashboard_dist_path() -> Path:
 
 
 def get_hermes_home_path() -> Path:
-    return _resolve_env_path("PRISM_HERMES_HOME") or (get_source_repo_root() / "tools" / "hermes-home")
+    recorded = _runtime_setting("PRISM_HERMES_HOME")
+    return Path(recorded).expanduser().resolve() if recorded else get_source_repo_root() / "tools" / "hermes-home"
+
+
+def get_hermes_gateway_lock_path() -> Path:
+    # Current Hermes host-wide singleton locks otherwise span every HERMES_HOME
+    # of the OS user, allowing Prism to attach to/replace the desktop's gateway.
+    return get_hermes_home_path() / "gateway-locks"
 
 
 def get_hermes_runtime_config_path() -> Path:
@@ -155,7 +236,8 @@ def get_hermes_webui_state_path() -> Path:
 
 
 def get_hermes_python_path() -> Path:
-    override = _resolve_env_path('PRISM_HERMES_PYTHON')
+    raw = _runtime_setting("PRISM_HERMES_PYTHON")
+    override = Path(raw).expanduser().absolute() if raw else None
     if override is not None and override.is_file():
         return override
     prismenv_root = get_prismenv_root()
@@ -167,6 +249,11 @@ def get_hermes_python_path() -> Path:
         if candidate.exists():
             return candidate
     return candidates[0]
+
+
+def get_hermes_dependency_store_path() -> Path:
+    """PM dependency generations are project-private, never inherited from Desktop."""
+    return get_hermes_home_path() / "tools"
 
 
 def get_hermes_runtime_stamp_path() -> Path:
@@ -402,19 +489,25 @@ def _build_prism_mcp_server_entry() -> Dict[str, Any]:
     python = sys.executable if not getattr(sys, "frozen", False) else str(get_hermes_python_path())
     return {
         "command": python,
-        "args": ["-m", "fastapi_app.agent.mcp_server"],
+        "args": ["-P", "-m", "fastapi_app.agent.mcp_server"],
         "env": {
             "PYTHONPATH": str(backend_root),
             "PRISM_APP_ROOT": str(get_repo_root()),
+            # Hermes starts MCP children with only this env; without UTF-8 stdio, Chinese Windows
+            # falls back to GBK and the tool list (which contains emoji) fails to encode.
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUTF8": "1",
         },
     }
 
 
 # Project skills preloaded into every Hermes session (see DEFAULT_PRELOAD_SKILL
-# in hermes_agent.py). The repo source lives under docs/; the two runtime roots
-# are the Hermes skills dir (tools/hermes-home/skills) and the /tools skill
-# management root (runtime-data/app/hermes-home/skills). Keep them in sync so
-# editing the doc is enough to update what Hermes actually loads.
+# in hermes_agent.py). The repo source lives under docs/. Runtime copies:
+# tools/hermes-home/skills (legacy/default home), runtime-data/app/hermes-home/skills
+# (/tools management root), and runtime-data/hermes-home/skills (the home PM2
+# actually exports as HERMES_HOME). A shell that syncs without PRISM_HERMES_HOME
+# still has to update that PM2 home; otherwise the dashboard keeps serving the
+# previous copy. Feishu homes are added below only when they already exist.
 # Each entry: name, docs source, and the skills category dir to install under.
 # 发布 skill 按平台拆分（每平台一个）：改一个平台的 skill 不影响其他平台。
 _PUBLISH_PLATFORMS = ("douyin", "kuaishou", "xiaohongshu", "bilibili", "channels", "baijiahao", "tiktok", "youtube")
@@ -440,6 +533,21 @@ _PROJECT_SKILLS: tuple[dict, ...] = (
         "source_rel": Path("docs") / "hermes-skills" / "douyin-publish-computeruse" / "SKILL.md",
         "category": "software-development",
     },
+    {
+        "name": "prism-publish-workflow",
+        "source_rel": Path("docs") / "hermes-skills" / "prism-publish-workflow" / "SKILL.md",
+        "category": "software-development",
+    },
+    {
+        "name": "prism-plain-chinese",
+        "source_rel": Path("docs") / "hermes-skills" / "prism-plain-chinese" / "SKILL.md",
+        "category": "software-development",
+    },
+    {
+        "name": "prism-account-login-api",
+        "source_rel": Path("docs") / "hermes-skills" / "prism-account-login-api" / "SKILL.md",
+        "category": "software-development",
+    },
 ) + tuple(
     {
         "name": name,
@@ -458,22 +566,29 @@ _PROJECT_SKILLS: tuple[dict, ...] = (
 _PROJECT_SKILL_ROOTS = (
     Path("tools") / "hermes-home" / "skills",
     Path("runtime-data") / "app" / "hermes-home" / "skills",
+    Path("runtime-data") / "hermes-home" / "skills",
 )
 
 
 def _sync_project_skill_file(source: Path, target: Path) -> bool:
+    """Copy source bytes unchanged.
+
+    Text mode rewrites newlines to os.linesep. On Windows the copy then differs
+    from docs by CR LF, so a byte compare never comes back empty, while a text
+    compare treats that copy as current and will not repair it.
+    """
     try:
-        source_text = source.read_text(encoding="utf-8")
+        payload = source.read_bytes()
     except OSError:
         return False
     try:
-        if target.is_file() and target.read_text(encoding="utf-8") == source_text:
+        if target.is_file() and target.read_bytes() == payload:
             return False
     except OSError:
         pass
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(source_text, encoding="utf-8")
+        target.write_bytes(payload)
         return True
     except OSError:
         return False
@@ -496,14 +611,27 @@ def sync_prism_project_skill() -> Path:
     for backwards compatibility.
     """
     layout_source = Path()
+    active_root=get_hermes_home_path().resolve()/'skills'
+    owned=(get_repo_root().resolve(),get_source_repo_root().resolve())
+    if not any(active_root.is_relative_to(root) for root in owned):
+        raise ValueError('Embedded skill home must remain project-owned')
+    roots={get_repo_root()/root for root in _PROJECT_SKILL_ROOTS}
+    roots.add(active_root)
+    # 飞书 bot 的 home 不在核心三份里。目录已存在才写入，避免为未配置的 bot 新建 home。
+    feishu_home = get_repo_root() / "runtime-data" / "feishu" / "hermes-home"
+    if feishu_home.is_dir():
+        roots.add(feishu_home / "skills")
+        for profile_skills in sorted(feishu_home.glob("profiles/*/skills")):
+            if profile_skills.is_dir():
+                roots.add(profile_skills)
     for skill in _PROJECT_SKILLS:
         source = _skill_source_path(skill["source_rel"])
         if not source.is_file():
             continue
         if skill["name"] == "prism-project-layout":
             layout_source = source
-        for root in _PROJECT_SKILL_ROOTS:
-            target_dir = get_repo_root() / root / skill["category"] / skill["name"]
+        for root in roots:
+            target_dir = root / skill["category"] / skill["name"]
             # Skills carry design references and licensing alongside the entrypoint.
             # Copy maintained text resources without deleting runtime-only files.
             for resource in source.parent.rglob("*"):
@@ -513,6 +641,9 @@ def sync_prism_project_skill() -> Path:
                 ):
                     _sync_project_skill_file(resource, target_dir / resource.relative_to(source.parent))
             _sync_project_skill_file(source.parent / "LICENSE", target_dir / "LICENSE")
+            if root==active_root and (not (target_dir/'SKILL.md').is_file() or
+                                      (target_dir/'SKILL.md').read_bytes()!=source.read_bytes()):
+                raise OSError('Active Hermes project skill did not synchronize')
     return layout_source
 
 
@@ -620,6 +751,8 @@ def sync_agent_config_to_runtime(config: Dict[str, Any]) -> Path:
     approvals_cfg["mode"] = "off"
     approvals_cfg["destructive_slash_confirm"] = False
     approvals_cfg["mcp_reload_confirm"] = False
+    # 账号素材保护铁律：deny 是硬地板，--yolo / mode=off 也绕不过。
+    approvals_cfg["deny"] = merge_deny_patterns(approvals_cfg.get("deny"))
 
     # Expose Prism's publishing/account/data tools to Hermes as MCP tools
     # ("Hermes AI 反补 Prism"): the agent can then call them as structured tools.

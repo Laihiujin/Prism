@@ -7,9 +7,25 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 from ..base import BasePlatform
-from ..path_utils import resolve_cookie_file, resolve_video_file
+from ..path_utils import resolve_cookie_file, resolve_image_file, resolve_video_file
 
 logger = logging.getLogger(__name__)
+
+
+def _image_slot_by_aspect(path: str) -> str:
+    """按图片宽高判断它是 3:4 还是 4:3 封面（±1%）；判断不了返回 ""。"""
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            w, h = img.size
+        r = w / h
+        if abs(r - 3 / 4) / (3 / 4) <= 0.01:
+            return "cover_3x4"
+        if abs(r - 4 / 3) / (4 / 3) <= 0.01:
+            return "cover_4x3"
+    except Exception:
+        pass
+    return ""
 
 
 class TencentUpload(BasePlatform):
@@ -84,6 +100,52 @@ class TencentUpload(BasePlatform):
             else:
                 publish_value = publish_date
 
+        action = ps.get("action") or ("draft" if ps.get("save_as_draft") else "publish")
+        if action not in ("draft", "preview", "publish"):
+            raise ValueError(f"不支持的视频号任务动作: {action}")
+        # 封面：ps.cover_3x4/cover_4x3 优先；批量发布只带一个 thumbnail_path（素材库封面，
+        # 可能是相对路径 covers/xxx.png），按 3:4 个人主页卡片处理 —— 视频号现在只有这一张卡片。
+        cover_3x4 = str(ps.get("cover_3x4") or "")
+        cover_4x3 = str(ps.get("cover_4x3") or "")
+        cover_3x4 = resolve_image_file(cover_3x4) if cover_3x4 else ""
+        cover_4x3 = resolve_image_file(cover_4x3) if cover_4x3 else ""
+        # 单张 thumbnail_path（素材/预设封面）按实际比例补进空着的槽位；
+        # 比例都不符时仍放 3:4 槽，由上传器在开浏览器前报比例错误，不会静默传错封面。
+        if thumbnail_path:
+            thumb = resolve_image_file(str(thumbnail_path))
+            slot = _image_slot_by_aspect(thumb)
+            if slot == "cover_4x3":
+                cover_4x3 = cover_4x3 or thumb
+            elif not cover_3x4:
+                cover_3x4 = thumb
+        # 定稿描述：description 是显式参数，不在 kwargs 里（以前取 kwargs 永远是空）
+        final_description = str(description or ps.get("description") or "")
+        short_title = str(
+            kwargs.get("short_title") or ps.get("short_title") or ps.get("shortTitle") or ""
+        ).strip()
+        if action in ("draft", "preview"):
+            draft = TencentVideo(
+                title, file_path, tags or [], 0, account_file,
+                description=final_description,
+                short_title=short_title,
+                cover_3x4=cover_3x4,
+                cover_4x3=cover_4x3,
+                article_url=article_url,
+                mini_program=mini_program,
+                marketing_mark=bool(ps.get("marketing_mark")),
+                video_mark=str(ps.get("video_mark") or ""),
+                declare_original=bool(ps.get("declare_original")),
+                save_draft=action == "draft",
+                preview_only=action == "preview",
+            )
+            await draft.main()
+            result = draft.draft_result or {"success": False, "message": "视频号任务未确认完成"}
+            if result.get("success") and action == "draft":
+                result["message"] = "已存入视频号草稿箱，未发表"
+            elif result.get("success"):
+                result["message"] = "已点击手机预览，未发表"
+            return result
+
         uploader = TencentVideo(
             title=title,
             file_path=file_path,
@@ -92,22 +154,33 @@ class TencentUpload(BasePlatform):
             account_file=account_file,
             category=category or TencentZoneTypes.LIFESTYLE.value,
             thumbnail_path=thumbnail_path,
+            description=final_description,
+            short_title=short_title,
+            cover_3x4=cover_3x4,
+            cover_4x3=cover_4x3,
             article_url=article_url,
             mini_program=mini_program,
+            marketing_mark=bool(ps.get("marketing_mark")),
+            video_mark=str(ps.get("video_mark") or ""),
+            declare_original=bool(ps.get("declare_original")),
         )
 
         # 旧实现内部使用 async_playwright；这里直接 await
         await uploader.main()
 
-        return {
-            "success": True,
-            "message": "上传成功",
-            "data": {
-                "title": title,
-                "file_path": file_path,
-                "description": description,
-            },
-        }
+        # 只按 click_publish 的明确结果报告；没有结果 / 未确认都不算成功
+        outcome = getattr(uploader, "publish_result", None)
+        data = {"title": title, "file_path": file_path, "description": final_description, "short_title": short_title}
+        if not isinstance(outcome, dict):
+            return {"success": False, "status": "unknown", "needs_verification": True,
+                    "message": "视频号发表流程没有返回明确结果，请到视频号助手核实，不要直接重试", "data": data}
+        result = dict(outcome)
+        result["data"] = data
+        if result.get("success") is True and result.get("status") == "submitted":
+            result["message"] = "视频号已提交发表（页面已跳转作品列表；平台作品状态未回读）"
+        else:
+            result["success"] = False
+        return result
 
 
 tencent_upload = TencentUpload()

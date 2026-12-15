@@ -1,0 +1,36 @@
+# Optional development overlay. Not loaded unless explicitly passed with -f.
+# WARNING: Enabling this requires recreating backend/worker/celery. Uvicorn reload can drop browser sessions.
+# Windows C: bind mounts have slow I/O and unreliable file watching; polling is enabled.
+# Mount only Python sources. Do not bind-mount all of /app: the Windows checkout uses CRLF
+# shell scripts, which break bash `set -o pipefail` in Linux containers. Deploy scripts stay
+# in the image (LF). Frontend stays on the prebuilt Next standalone image.
+# Usage:
+#   $env:PRISM_DEV_SOURCE='/path/to/prism'
+#   docker compose ... -f compose.dev-hotreload.yml up -d --no-deps backend worker celery
+services:
+  backend:
+    environment:
+      PRISM_ENV: development
+      DEBUG: "true"
+      WATCHFILES_FORCE_POLLING: "true"
+      CHOKIDAR_USEPOLLING: "true"
+    volumes:
+      - type: bind
+        source: ${PRISM_DEV_SOURCE:-E:/Laihiujin/Prism}/prism_backend
+        target: /app/prism_backend
+  worker:
+    environment:
+      PRISM_ENV: development
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - type: bind
+        source: ${PRISM_DEV_SOURCE:-E:/Laihiujin/Prism}/prism_backend
+        target: /app/prism_backend
+  celery:
+    environment:
+      PRISM_ENV: development
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - type: bind
+        source: ${PRISM_DEV_SOURCE:-E:/Laihiujin/Prism}/prism_backend
+        target: /app/prism_backend

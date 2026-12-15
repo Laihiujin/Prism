@@ -36,6 +36,7 @@
 # FastAPI APP
 import uvicorn
 from fastapi import FastAPI
+from .. import __version__
 from .api.router import router as api_router
 
 # PyWebIO APP
@@ -91,7 +92,7 @@ tags_metadata = [
     },
 ]
 
-version = config['API']['Version']
+version = __version__
 update_time = config['API']['Update_Time']
 environment = config['API']['Environment']
 

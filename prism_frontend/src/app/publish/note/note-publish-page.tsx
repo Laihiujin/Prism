@@ -668,7 +668,7 @@ export default function NotePublishPage({ initialPlatform }: { initialPlatform?:
                   <Switch id={`note-config-${platform}`} checked={plan.platformConfigEnabled?.[platform] === true} onCheckedChange={enabled => setPlan(prev => ({ ...prev, platformConfigEnabled: { ...prev.platformConfigEnabled, [platform]: enabled } }))} />
                 </div>
                 {plan.platformConfigEnabled?.[platform] === true && <div className="pt-2">
-                  {platform === "douyin" ? <DouyinConfig {...commonProps} /> : platform === "xiaohongshu" ? <XhsConfig {...commonProps} /> : <KuaishouConfig {...commonProps} />}
+                  {platform === "douyin" ? <DouyinConfig draftSupported={false} {...commonProps} /> : platform === "xiaohongshu" ? <XhsConfig {...commonProps} /> : <KuaishouConfig {...commonProps} />}
                 </div>}
               </div>
             ))}

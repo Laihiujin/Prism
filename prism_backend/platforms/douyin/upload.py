@@ -21,6 +21,7 @@ from myUtils.publish_page_controls import dismiss_publish_guides, set_radio_choi
 from utils.video_probe import probe_video_metadata
 from ..base import BasePlatform
 from ..path_utils import resolve_cookie_file, resolve_video_file
+from .schedule_tz import BEIJING_TZ, format_douyin_schedule, parse_schedule_text, to_beijing_naive
 
 logger = logging.getLogger(__name__)
 
@@ -218,16 +219,39 @@ class DouyinUpload(BasePlatform):
         Returns:
             上传结果
         """
+        # 定稿标题发布前校验：超长/多行/含 # 直接报错，不截断、不改写（上传开始前抛出）
+        from myUtils.douyin_title import validate_douyin_title
+        title = validate_douyin_title(title)
+        settings = kwargs.get("platform_settings") or {}
+        private_publish = who_can_see == "仅自己可见" and not (isinstance(settings, dict) and settings.get("save_as_draft"))
+        if private_publish or (isinstance(settings, dict) and settings.get("save_as_draft")):
+            # 草稿走只会点「暂存离开」的上传器；私密发布也走它，因为它发布前会确认已选中仅自己可见。
+            from uploader.douyin_uploader.main_refactored import DouYinVideo
+            app = DouYinVideo(
+                str(title).splitlines()[0].strip(), file_path, tags or [], 0, resolve_cookie_file(account_file),
+                thumbnail_landscape_path=settings.get("cover_landscape") or None,
+                thumbnail_portrait_path=settings.get("cover_portrait") or None,
+                productLink=product_link, productTitle=product_title,
+                desc=description, headless=True, declaration=declaration, location=location,
+                who_can_see=who_can_see, save_permission=save_permission,
+                hotspot=hotspot, collection=collection, save_draft=not private_publish,
+                paid_video=(
+                    {"price": settings["paid_price"], "title": settings.get("paid_title"), "free_trial": bool(settings.get("paid_free_trial"))}
+                    if settings.get("paid_price") else None
+                ),
+            )
+            await app.main()
+            if private_publish:
+                return {"success": True, "message": "已发布为仅自己可见"}
+            result = app.draft_result or {"success": False, "message": "未确认抖音草稿已保存"}
+            if result.get("success"):
+                result["message"] = "已存为抖音草稿，未发布；" + result["how_to_find"]
+            return result
         try:
             async with async_playwright() as playwright:
                 logger.info(f"[DouyinUpload] 实现版本: {DOUYIN_PLATFORM_UPLOAD_BUILD_TAG} (file={__file__})")
 
-                # 🆕 标题清理逻辑（从旧版迁移）
-                clean_title = str(title).splitlines()[0].strip()
-                if "#" in clean_title:
-                    clean_title = clean_title.split("#", 1)[0].strip()
-                    logger.info(f"[DouyinUpload] 标题已清理: {title} -> {clean_title}")
-                title = clean_title
+                # 标题已在入口 validate_douyin_title 校验（单行、无 #、不超长），这里不再改写
 
                 account_file = resolve_cookie_file(account_file)
                 file_path = resolve_video_file(file_path)
@@ -241,21 +265,14 @@ class DouyinUpload(BasePlatform):
                 
                 publish_dt: Optional[datetime] = None
                 if publish_date:
+                    # 统一换算成北京时间 naive（抖音页面按北京时间理解）；naive 输入保持原样，
+                    # 'Z' 按 UTC 解析，不再被剥掉当本地时间。
                     if isinstance(publish_date, datetime):
-                        publish_dt = publish_date
+                        publish_dt = to_beijing_naive(publish_date)
                     elif isinstance(publish_date, (int, float)):
-                        publish_dt = datetime.fromtimestamp(publish_date)
+                        publish_dt = datetime.fromtimestamp(publish_date, BEIJING_TZ).replace(tzinfo=None)
                     elif isinstance(publish_date, str):
-                        s = publish_date.strip().replace("T", " ").replace("Z", "")
-                        try:
-                            publish_dt = datetime.fromisoformat(s)
-                        except Exception:
-                            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-                                try:
-                                    publish_dt = datetime.strptime(s, fmt)
-                                    break
-                                except Exception:
-                                    continue
+                        publish_dt = parse_schedule_text(publish_date)
 
                     # 抖音定时发布规则验证：2小时后~14天内
                     if publish_dt:
@@ -415,7 +432,8 @@ class DouyinUpload(BasePlatform):
             }
 
     async def _fill_title_best_effort(self, page: Page, title: str) -> bool:
-        desired = (title or "").strip()[:30]
+        # 不截断：入口已校验长度；这里只填定稿原文并要求回读完全一致
+        desired = (title or "").strip()
         if not desired:
             return False
 
@@ -436,7 +454,7 @@ class DouyinUpload(BasePlatform):
                 await page.wait_for_timeout(100)
                 try:
                     val = await loc.input_value()
-                    if (val or "") == desired or desired in (val or ""):
+                    if (val or "").strip() == desired:
                         return True
                 except Exception:
                     continue
@@ -1001,7 +1019,7 @@ class DouyinUpload(BasePlatform):
         await label_element.click()
         await asyncio.sleep(1)
         
-        publish_date_hour = publish_date.strftime("%Y-%m-%d %H:%M")
+        publish_date_hour = format_douyin_schedule(publish_date)
         await page.locator('.semi-input[placeholder="日期和时间"]').click()
         await page.keyboard.press("Control+KeyA")
         await page.keyboard.type(str(publish_date_hour))

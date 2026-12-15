@@ -84,6 +84,10 @@ class BilibiliLoginServiceV2:
 
 
 class DouyinLoginServiceV2:
+    """⚠️【已废弃·死代码】仅被本文件末尾 get_login_service_v2 的映射表引用，
+    而该函数全仓库零调用。实际抖音登录走 app_new/platforms/douyin.py
+    （经 automation_worker）。改动本类不影响线上登录。"""
+
     _adapter = DouyinQrLoginAdapter()
 
     @staticmethod
@@ -127,6 +131,12 @@ class DouyinLoginServiceV2:
 
 
 class KuaishouLoginServiceV2:
+    """⚠️【已废弃·死代码】仅被 get_login_service_v2 映射表引用，该函数零调用。
+
+    排查「快手二维码出不来」时不要改这里——真实链路是
+    app_new/platforms/kuaishou.py::KuaishouAdapter（经 automation_worker）。
+    """
+
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         adapter = _load_adapter(PlatformType.KUAISHOU)(get_adapter_config())
@@ -161,6 +171,9 @@ class KuaishouLoginServiceV2:
 
 
 class XiaohongshuLoginServiceV2:
+    """⚠️【已废弃·死代码】仅被 get_login_service_v2 映射表引用，该函数零调用。
+    实际小红书登录走 app_new/platforms/xiaohongshu.py（经 automation_worker）。"""
+
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         adapter = _load_adapter(PlatformType.XIAOHONGSHU)(get_adapter_config())
@@ -194,6 +207,9 @@ class XiaohongshuLoginServiceV2:
 
 
 class TencentLoginServiceV2:
+    """⚠️【已废弃·死代码】仅被 get_login_service_v2 映射表引用，该函数零调用。
+    实际视频号登录走 app_new/platforms/tencent.py（经 automation_worker）。"""
+
     @staticmethod
     async def get_qrcode() -> Tuple[str, str, str]:
         adapter = _load_adapter(PlatformType.TENCENT)(get_adapter_config())
@@ -230,6 +246,13 @@ class TencentLoginServiceV2:
 
 
 def get_login_service_v2(platform: PlatformType):
+    """⚠️【已废弃·零调用】本函数没有被任何代码用于 V2/旧版切换，所谓
+    「版本切换」机制事实上并未接入。真实登录链路是
+    router.py → automation_worker.client → worker.py → app_new/platforms/*.py。
+
+    例外：BilibiliLoginServiceV2 仍被 platforms/bilibili/router_biliup.py 直接
+    引用（不走本函数），因此该类保留。
+    """
     service_map = {
         PlatformType.BILIBILI: BilibiliLoginServiceV2,
         PlatformType.XIAOHONGSHU: XiaohongshuLoginServiceV2,

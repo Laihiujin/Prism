@@ -10,18 +10,23 @@ import {
   ChevronsLeft,
   ChevronDown,
   ClipboardList,
+  Cpu,
+  Database,
   QrCode,
   Fingerprint,
   FolderKanban,
   Globe,
+  Landmark,
   LayoutDashboard,
   LayoutGrid,
+  Newspaper,
+  Send,
   Settings,
+  ShieldAlert,
   UsersRound,
   Video,
   Boxes,
   Network,
-  MessageCircle,
   ImageIcon,
   Layers,
 } from "lucide-react"
@@ -32,6 +37,8 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { HermesLogoIcon } from "@/components/hermes-logo-icon"
 import GradientText from "@/components/GradientText"
+import { WorkspaceSwitcher } from "@/components/layout/workspace-switcher"
+import { isModuleVisible, type ModuleKey } from "@/lib/module-visibility"
 import { cn } from "@/lib/utils"
 
 const DouyinIcon = ({ className }: { className?: string }) => (
@@ -82,6 +89,18 @@ const TwitterIcon = ({ className }: { className?: string }) => (
   </div>
 )
 
+const WeiboIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/weibo.svg" alt="Weibo" width={16} height={16} className="object-contain" />
+  </div>
+)
+
+const WechatMpIcon = ({ className }: { className?: string }) => (
+  <div className={cn("relative flex shrink-0 items-center justify-center", className)}>
+    <Image src="/wechatMp.svg" alt="WeChat MP" width={16} height={16} className="object-contain" />
+  </div>
+)
+
 interface NavItem {
   label: string
   href?: string
@@ -89,6 +108,16 @@ interface NavItem {
   disabled?: boolean
   external?: boolean
   children?: NavItem[]
+  /** 归属的隐藏模块（见 lib/module-visibility）；隐藏时不渲染该入口。 */
+  module?: ModuleKey
+}
+
+/** 递归丢掉隐藏模块的入口；子项全被隐藏时父项一起不显示。 */
+function filterVisible(item: NavItem): NavItem | null {
+  if (item.module && !isModuleVisible(item.module)) return null
+  if (!item.children?.length) return item
+  const children = item.children.map(filterVisible).filter((child): child is NavItem => Boolean(child))
+  return children.length ? { ...item, children } : null
 }
 
 function matchesNav(item: NavItem, pathname: string): boolean {
@@ -123,11 +152,19 @@ const navSections: NavSection[] = [
       { label: "账号管理", href: "/account", icon: UsersRound },
       { label: "素材管理", href: "/materials", icon: FolderKanban, children: [
         { label: "图片素材", href: "/materials/images", icon: ImageIcon },
-        { label: "视频素材", href: "/materials/videos", icon: Video },
+        { label: "视频素材", href: "/materials/videos", icon: Video, children: [
+          { label: "封面素材", href: "/materials/covers", icon: ImageIcon },
+        ] },
       ] },
-      { label: "代理管理", href: "/ip-pool", icon: Globe },
-      { label: "代理网关", href: "/persona-proxy", icon: Network },
-      { label: "Persona", href: "/persona", icon: Fingerprint },
+      {
+        label: "代理/IP",
+        icon: Globe,
+        children: [
+          { label: "代理管理", href: "/ip-pool", icon: Globe },
+          { label: "代理网关", href: "/persona-proxy", icon: Network },
+          { label: "Persona", href: "/persona", icon: Fingerprint },
+        ],
+      },
     ],
   },
   {
@@ -148,6 +185,7 @@ const navSections: NavSection[] = [
           { label: "抖音", href: "/publish/note/douyin", icon: DouyinIcon },
           { label: "快手", href: "/publish/note/kuaishou", icon: KuaishouIcon },
           { label: "小红书", href: "/publish/note/xiaohongshu", icon: XhsIcon },
+          { label: "图文预设", href: "/publish/note/presets", icon: Newspaper },
         ] },
         { label: "B站分P", href: "/publish/bilibili", icon: Layers },
       ] },
@@ -158,27 +196,57 @@ const navSections: NavSection[] = [
   {
     label: "数据",
     items: [
-      { label: "数据中心", href: "/analytics", icon: BarChart3 },
       {
-        label: "视频数据",
-        icon: Video,
+        label: "官方创作者中心数据",
+        href: "/official-data",
+        icon: Landmark,
         children: [
-          { label: "抖音", href: "/analytics/videos/douyin", icon: DouyinIcon },
-          { label: "B 站", href: "/analytics/videos/bilibili", icon: BilibiliIcon },
-          { label: "快手", href: "/analytics/videos/kuaishou", icon: KuaishouIcon },
-          { label: "小红书", href: "/analytics/videos/xiaohongshu", icon: XhsIcon },
-          { label: "视频号", href: "/analytics/videos/channels", icon: ChannelsIcon },
-          { label: "TikTok", href: "/analytics/videos/tiktok", icon: TikTokIcon },
-          { label: "YouTube", href: "/analytics/videos/youtube", icon: YoutubeIcon },
+          { label: "抖音创作者", href: "/official-data/douyin", icon: DouyinIcon },
+          { label: "小红书创作者", href: "/official-data/xiaohongshu", icon: XhsIcon },
+          { label: "B站创作者", href: "/official-data/bilibili", icon: BilibiliIcon },
+          { label: "视频号创作者", href: "/official-data/channels", icon: ChannelsIcon },
+          { label: "微博创作者", href: "/official-data/weibo", icon: WeiboIcon },
+          { label: "公众号 / 服务号", href: "/official-data/wechat", icon: WechatMpIcon },
+          { label: "商业接口", href: "/official-data/commercial", icon: Database },
+          { label: "采集中心", href: "/official-data/collector", icon: Cpu },
         ],
       },
+      {
+        label: "数据中心",
+        href: "/analytics",
+        icon: BarChart3,
+        children: [
+          {
+            label: "视频数据",
+            icon: Video,
+            children: [
+              { label: "抖音", href: "/analytics/videos/douyin", icon: DouyinIcon },
+              { label: "B 站", href: "/analytics/videos/bilibili", icon: BilibiliIcon },
+              { label: "快手", href: "/analytics/videos/kuaishou", icon: KuaishouIcon },
+              { label: "小红书", href: "/analytics/videos/xiaohongshu", icon: XhsIcon },
+              { label: "视频号", href: "/analytics/videos/channels", icon: ChannelsIcon },
+              { label: "TikTok", href: "/analytics/videos/tiktok", icon: TikTokIcon },
+              { label: "YouTube", href: "/analytics/videos/youtube", icon: YoutubeIcon },
+              { label: "微博", href: "/analytics/videos/weibo", icon: WeiboIcon },
+            ],
+          },
+          {
+            label: "图文数据",
+            icon: Newspaper,
+            children: [
+              { label: "公众号数据", href: "/analytics/wechat-mp", icon: WechatMpIcon },
+            ],
+          },
+        ],
+      },
+      { label: "舆情数据", href: "/sentiment", icon: ShieldAlert, module: "sentiment" },
     ],
   },
   {
     label: "智能",
     items: [
       { label: "Hermes Agent", href: "/ai-agent", icon: HermesLogoIcon },
-      { label: "HermesChat", href: "/hermes-chat", icon: MessageCircle },
+      { label: "飞书协同推送", href: "/feishu-sync", icon: Send },
       { label: "开发者工具", href: "/tools", icon: Boxes },
     ],
   },
@@ -205,6 +273,15 @@ export function SidebarNew({
   onNavigate,
 }: SidebarProps) {
   const pathname = usePathname()
+  const sections = React.useMemo<NavSection[]>(
+    () => navSections
+      .map((section) => ({
+        ...section,
+        items: section.items.map(filterVisible).filter((item): item is NavItem => Boolean(item)),
+      }))
+      .filter((section) => section.items.length > 0),
+    [],
+  )
 
   return (
     <div className="relative flex">
@@ -252,21 +329,11 @@ export function SidebarNew({
           </AnimatePresence>
         </div>
 
-        {!collapsed && (
-          <div className="border-b border-border px-3 py-2">
-            <button
-              type="button"
-              className="flex h-8 w-full items-center justify-between border border-border bg-background px-2.5 text-left text-[11px] text-foreground/70 transition hover:bg-accent hover:text-foreground"
-            >
-              <span className="truncate">this workspace (default)</span>
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-foreground/40" />
-            </button>
-          </div>
-        )}
+        <WorkspaceSwitcher collapsed={collapsed} />
 
-        <ScrollArea className="scrollbar-none flex-1 px-2 py-3">
+        <ScrollArea className="scrollbar-none min-h-0 flex-1 px-2 py-3">
           <nav className="space-y-6">
-            {navSections.map((section) => (
+            {sections.map((section) => (
               <div key={section.label} className="space-y-1">
                 <AnimatePresence mode="wait">
                   {!collapsed && (
@@ -290,12 +357,16 @@ export function SidebarNew({
                     const hasChildren = (item.children?.length ?? 0) > 0
 
                     if (hasChildren) {
-                      const shouldOpen = item.label === "矩阵发布" ? false : matchesNav(item, pathname)
+                      const hasActiveChild = matchesNav(item, pathname)
+                      const shouldOpen = item.label === "矩阵发布" ? false : hasActiveChild
                       const triggerContent = (
                         <div
+                          onClick={collapsed ? () => setCollapsed(false) : undefined}
                           className={cn(
-                            "group relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-200",
-                            "text-foreground/70 hover:bg-accent hover:text-accent-foreground",
+                            "group relative flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-200",
+                            hasActiveChild
+                              ? "text-foreground hover:bg-accent hover:text-accent-foreground"
+                              : "text-foreground/70 hover:bg-accent hover:text-accent-foreground",
                           )}
                         >
                           <Icon className="relative h-5 w-5 shrink-0" suppressHydrationWarning />

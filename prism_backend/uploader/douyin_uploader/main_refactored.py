@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from urllib.parse import urlparse
 from datetime import datetime
 
 import asyncio
@@ -21,9 +22,37 @@ from utils.login_qrcode import save_data_url_image
 from utils.log import douyin_logger
 from myUtils.browser_context import launch_optional_browser
 from myUtils.publish_page_controls import dismiss_publish_guides, douyin_video_upload_input
+from platforms.douyin.schedule_tz import format_douyin_schedule, to_beijing_naive
 
 DOUYIN_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 DOUYIN_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
+
+
+
+_INVISIBLE = {"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060", "\xa0"}
+
+
+def normalize_editor_text(text: str) -> str:
+    """去掉抖音富文本附加的零宽字符/不换行空格，便于校验。"""
+    return "".join(ch for ch in text or "" if ch not in _INVISIBLE).rstrip()
+
+
+def split_description_topics(description: str, tags) -> tuple[str, list[str]]:
+    """拆出简介里的 #话题，与 tags 合并并去重（保留首次出现顺序）。
+
+    返回 (不含话题的正文, 话题列表[不带#])。
+    """
+    import re
+    text = normalize_editor_text((description or "").replace("\r", "").replace("\xa0", " "))
+    found = re.findall(r"#([^\s#]+)", text)
+    body = re.sub(r"\s*#[^\s#]+", "", text).strip()
+    topics, seen = [], set()
+    for raw in [*found, *(tags or [])]:
+        tag = str(raw).strip().lstrip("#").strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            topics.append(tag)
+    return body, topics
 
 
 def _msg(emoji: str, text: str) -> str:
@@ -64,14 +93,15 @@ async def _read_verify_code(code_file: str) -> str:
         return ""
 
 
-async def cookie_auth(account_file):
+async def cookie_auth(account_file, headless: bool | None = None):
     # 抖音无头会撞反爬墙→content/upload 跳登录→误判 cookie 失效（间歇性）。校验必须有头。
     # 即便有头，页面慢/瞬时跳转仍会让 wait_for_url(精确URL,5s) 误判→重试3次+宽松判定(URL含 content/upload 且无登录文案)。
     # 允许 linux server 用户通过 env var 强制无头: DOUYIN_COOKIE_AUTH_HEADLESS=true
-    use_headless = os.environ.get("DOUYIN_COOKIE_AUTH_HEADLESS", "").lower() in ("1", "true", "yes")
+    use_headless = headless if headless is not None else os.environ.get("DOUYIN_COOKIE_AUTH_HEADLESS", "").lower() in ("1", "true", "yes")
     launch_kwargs = {
         "headless": use_headless,
-        "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+        # 沙箱由 patchright 按平台默认处理，不再显式关闭（重复标记会被平台识别）
+        "args": ["--disable-blink-features=AutomationControlled"],
     }
     if LOCAL_CHROME_PATH:
         launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
@@ -290,6 +320,12 @@ async def douyin_cookie_gen(
         return result
 
 
+def is_publish_request(method: str, url: str) -> bool:
+    """True for a request that would publish a Douyin work."""
+    path = urlparse(url).path
+    return method.upper() != "GET" and ("/aweme/create" in path or "/media/aweme/post" in path)
+
+
 class DouYinBaseUploader(BaseVideoUploader):
     def __init__(
         self,
@@ -313,12 +349,17 @@ class DouYinBaseUploader(BaseVideoUploader):
     async def validate_base_args(self):
         if not os.path.exists(self.account_file):
             raise RuntimeError(f"cookie文件不存在，请先完成抖音登录: {self.account_file}")
-        if not await cookie_auth(self.account_file):
+        # A draft save checks login in the same browser mode that will do the work.
+        check_headless = self.headless if getattr(self, "save_draft", False) else None
+        if not await cookie_auth(self.account_file, headless=check_headless):
             raise RuntimeError(f"cookie文件已失效，请先完成抖音登录: {self.account_file}")
         if self.publish_strategy not in {DOUYIN_PUBLISH_STRATEGY_IMMEDIATE, DOUYIN_PUBLISH_STRATEGY_SCHEDULED}:
             raise ValueError(f"不支持的发布策略: {self.publish_strategy}")
 
         if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED:
+            # 带时区的时间先换算成北京时间（抖音页面按北京时间理解），再校验与输入
+            if isinstance(self.publish_date, datetime):
+                self.publish_date = to_beijing_naive(self.publish_date)
             self.publish_date = self.validate_publish_date(self.publish_date)
         else:
             self.publish_date = 0
@@ -331,7 +372,7 @@ class DouYinBaseUploader(BaseVideoUploader):
         label_element = page.locator("[class^='radio']:has-text('定时发布')")
         await label_element.click()
         await asyncio.sleep(1)
-        publish_date_hour = publish_date.strftime("%Y-%m-%d %H:%M")
+        publish_date_hour = format_douyin_schedule(publish_date)
 
         await asyncio.sleep(1)
         await page.locator('.semi-input[placeholder="日期和时间"]').click()
@@ -340,37 +381,65 @@ class DouYinBaseUploader(BaseVideoUploader):
         await page.keyboard.press("Enter")
         await asyncio.sleep(1)
 
-    async def fill_title_and_description(self, page: Page, title: str, description: str, tags: list[str] | None = None):
+    async def fill_title_and_description(self, page: Page, title: str, description: str, tags: list[str] | None = None,
+                                         verify_title: bool = False):
         # 2026-06 抖音发布页 DOM：标题=input[placeholder*=填写作品标题]，描述=div.zone-container[contenteditable]
         # version_2(post/video) 发布页要等视频上传完才渲染表单（实测约 40s），故等待超时给到 120s
         title_input = page.locator('input[placeholder*="填写作品标题"]').first
         await title_input.wait_for(state="visible", timeout=120000)
-        await title_input.fill(title[:30])
+        from myUtils.douyin_title import DOUYIN_TITLE_MAX_LENGTH, DouyinTitleError
+        if len(title or "") > DOUYIN_TITLE_MAX_LENGTH:
+            raise DouyinTitleError(f"抖音标题超过 {DOUYIN_TITLE_MAX_LENGTH} 字，不会自动截断")
+        await title_input.fill(title or "")
+        if verify_title:
+            # 回读：平台若按自己的规则（如 emoji 计数）截掉了字，立即停止，不带着被改的标题继续
+            filled = (await title_input.input_value() or "").strip()
+            if filled != (title or "").strip():
+                raise RuntimeError(f"抖音标题回读不一致（页面={filled!r}，定稿={title!r}），已停止")
 
         description_editor = page.locator('div.zone-container[contenteditable="true"]').first
         await description_editor.wait_for(state="visible", timeout=120000)
         await description_editor.click()
-        await page.keyboard.press("Control+KeyA")
+        # 用 DOM 选区全选再删除（macOS 上 Control+A 不是全选，旧内容会残留）
+        await description_editor.evaluate(
+            "el => { el.focus(); const r = document.createRange(); r.selectNodeContents(el);"
+            " const s = getSelection(); s.removeAllRanges(); s.addRange(r); }"
+        )
         await page.keyboard.press("Delete")
 
-        for tag in tags or []:
+        # 简介里自带的 #话题 抽出来，与 tags 合并去重后统一逐个输入，避免同一话题输入两次、
+        # 也避免正文里的 # 触发候选浮层打乱光标。
+        body, topics = split_description_topics(
+            description if description and description != title else "", tags
+        )
+        # Callers fall back to the title when there is no description; that is not body text.
+        if body:
+            await page.keyboard.type(body)
+            await page.keyboard.press("Space")
+
+        for tag in topics:
             # 严禁把多个话题拼成一串后 paste/type_text；每个话题独立逐字输入，
             # 再用一次 Space 确认，避免重复 ##、换行和候选浮层误选。
-            expected_topic = "#" + str(tag).lstrip("#")
-            await page.keyboard.type(expected_topic)
+            expected_topic = "#" + tag
+            # 上一个话题转成话题节点 / 候选浮层加载时编辑器会重绘，光标可能跳到中间，
+            # 后续字符就会插进别的话题里（如 "#凯#迪双摄…迪仕…"）。每次输入前把光标放回末尾。
+            await self._move_caret_to_end(description_editor)
+            await page.keyboard.type(expected_topic, delay=60)
+            await page.wait_for_timeout(400)
             # 中文输入法/富文本异常时，禁止紧接着按空格制造孤立「#」；
             # 必须先确认当前编辑器文本确实包含本次完整话题。
             current_text = await description_editor.inner_text()
-            # 抖音富文本在话题节点后可能附加零宽空格(U+200B/200C/200D等)，先去不可见字符再校验，避免误判“未完整输入”
-            _norm = "".join(
-                ch for ch in current_text
-                if not (0x200B <= ord(ch) <= 0x200D) and ch not in "\ufeff\u2060\xa0"
-            ).rstrip()
-            if not _norm.endswith(expected_topic):
+            if not normalize_editor_text(current_text).endswith(expected_topic):
                 raise RuntimeError(f"话题未完整输入，停止确认空格: expected={expected_topic!r}, actual={current_text!r}")
             await page.keyboard.press("Space")
-            await page.wait_for_timeout(200)
+            await page.wait_for_timeout(300)
         await page.keyboard.press("Escape")  # 收起话题下拉，避免浮层拦截后续点击
+
+    async def _move_caret_to_end(self, editor):
+        await editor.evaluate(
+            "el => { el.focus(); const r = document.createRange(); r.selectNodeContents(el); r.collapse(false);"
+            " const s = getSelection(); s.removeAllRanges(); s.addRange(r); }"
+        )
 
     async def _select_topic_exact(self, page: Page, tag: str) -> bool:
         """在话题补全下拉中选中与 tag 文本一致、且字符数一致的项；必要时下滑重试。"""
@@ -712,6 +781,8 @@ class DouYinVideo(DouYinBaseUploader):
         cover_orientation: str = "landscape",
         cover_file: str = "",
         preview_only: bool = False,
+        save_draft: bool = False,
+        paid_video: dict | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -721,7 +792,9 @@ class DouYinVideo(DouYinBaseUploader):
             headless=headless,
             preview_only=preview_only,
         )
-        self.title = title
+        # 定稿标题在构造时（上传前）校验：超长/多行/含 # 直接报错，不截断
+        from myUtils.douyin_title import validate_douyin_title
+        self.title = validate_douyin_title(title)
         self.file_path = file_path
         self.tags = tags
         self.thumbnail_landscape_path = thumbnail_landscape_path
@@ -741,6 +814,11 @@ class DouYinVideo(DouYinBaseUploader):
         self.miniProgram = miniProgram
         self.cover_orientation = cover_orientation
         self.cover_file = cover_file or ""
+        # save_draft: 跑完填表后只点「暂存离开」，并拦截发布接口；绝不点「发布」。
+        self.save_draft = save_draft
+        self.draft_result: dict | None = None
+        # paid_video: {"price", "title", "free_trial"}；仅草稿模式使用，协议勾选留给用户。
+        self.paid_video = paid_video
 
     async def apply_self_declaration(self, page: Page) -> None:
         if not self.declaration:
@@ -872,8 +950,86 @@ class DouYinVideo(DouYinBaseUploader):
             douyin_logger.debug(_msg("��", f"推荐封面处理跳过：{exc}"))
         return False
 
+    async def _set_both_covers(self, page: Page) -> None:
+        """Upload the 4:3 and 3:4 covers into their own tabs of the cover editor."""
+        await dismiss_publish_guides(page)
+        await page.get_by_text("选择封面", exact=True).first.click(force=True, timeout=5000)
+        modal = page.locator("div.dy-creator-content-modal").first
+        await modal.wait_for(state="visible", timeout=20000)
+        await page.wait_for_timeout(1500)
+        async def _pick_input():
+            # 2026-11 实测：已自动生成封面时，弹窗里是
+            #   input.semi-upload-hidden-input        （上传新封面）
+            #   input.semi-upload-hidden-input-replace（替换当前封面，真正生效的是它）
+            # 旧代码按 class 数 nth(1)，只能数到 1 个而超时。
+            rep = modal.locator("input.semi-upload-hidden-input-replace")
+            try:
+                await rep.first.wait_for(state="attached", timeout=6000)
+                douyin_logger.info("[cover] 使用 replace 输入")
+                return rep.first
+            except Exception:
+                pass
+            loc = modal.locator("input.semi-upload-hidden-input")
+            n = await loc.count()
+            douyin_logger.info(f"[cover] 无 replace 输入，使用 upload 输入（共 {n} 个）")
+            return loc.last if n else modal.locator("input[type=file]").last
+
+        await (await _pick_input()).set_input_files(self.thumbnail_landscape_path)
+        await page.wait_for_timeout(3000)
+        await modal.get_by_role("button", name="设置竖封面").first.click(timeout=8000)
+        await modal.get_by_text("竖封面预览", exact=False).first.wait_for(state="visible", timeout=8000)
+        await (await _pick_input()).set_input_files(self.thumbnail_portrait_path)
+        await page.wait_for_timeout(3000)
+        await modal.get_by_role("button", name="完成", exact=True).click(timeout=8000)
+        try:
+            await modal.wait_for(state="hidden", timeout=6000)
+        except Exception:
+            await self._force_close_cover_modal(page, modal)
+        douyin_logger.info(_msg("🥳", "横竖两张封面已设置"))
+
+    async def _set_paid_video(self, page: Page) -> None:
+        """Fill the 付费视频 section; the page only offers it for some videos and accounts."""
+        row = page.locator("div.content-obt4oA").filter(has_text="付费视频").first
+        if not await row.count():
+            raise RuntimeError("此视频或账号的发布页没有「付费视频」")
+        await row.locator("input.semi-switch-native-control").first.click(force=True, timeout=5000)
+        await row.locator('input[placeholder="请输入视频售价"]').fill(str(self.paid_video["price"]))
+        title = self.paid_video.get("title")
+        if title:
+            await row.locator('input[placeholder*="标题"]').first.fill(str(title))
+        trial = "有试看" if self.paid_video.get("free_trial") else "无试看"
+        await row.locator("label").filter(has_text=trial).first.click(force=True, timeout=5000)
+
+    async def _save_draft_and_leave(self, page: Page, context) -> dict:
+        """Press 暂存离开 and confirm the page offers the draft back.
+
+        The draft lives in this browser profile's localStorage (publish_form_cache),
+        so the state is written to account_file to keep it for this account.
+        """
+        for _ in range(60):
+            if not await page.get_by_text("封面检测中", exact=False).count():
+                break
+            await page.wait_for_timeout(1000)
+        await dismiss_publish_guides(page)
+        await page.get_by_role("button", name="暂存离开", exact=True).dispatch_event("click")
+        await page.wait_for_url("**/content/upload**", timeout=20000)
+        resume = page.get_by_text("继续编辑", exact=True).first
+        await resume.wait_for(state="visible", timeout=20000)
+        await context.storage_state(path=self.account_file)
+        return {
+            "success": True,
+            "platform": "douyin",
+            "saved_as": "draft",
+            "published": False,
+            "draft_location": "browser_profile",
+            "how_to_find": "用同一账号状态打开上传页，点击「继续编辑」；不在作品管理列表，也不在其他浏览器中",
+        }
+
     async def set_thumbnail(self, page: Page):
         if not self.thumbnail_landscape_path and not self.thumbnail_portrait_path and not self.cover_file:
+            return
+        if self.thumbnail_landscape_path and self.thumbnail_portrait_path:
+            await self._set_both_covers(page)
             return
 
         douyin_logger.info(_msg("🏃", "小人正在设置视频封面"))
@@ -890,7 +1046,16 @@ class DouYinVideo(DouYinBaseUploader):
         #   [0]/[1] 左侧“AI生成参考图”上传/替换，[2]/[3] 才是“上传封面”/替换。
         # 旧代码用 .first 传到了 AI 参考图（不会成为封面）→ 这就是“传了却没封面”的根因。
         # 取 input.semi-upload-hidden-input 的第 2 个（nth(1)），即真正的封面上传输入。
-        cover_upload = cover_locator.locator("input.semi-upload-hidden-input").nth(1)
+        _rep = cover_locator.locator("input.semi-upload-hidden-input-replace")
+        try:
+            await _rep.first.wait_for(state="attached", timeout=6000)
+            cover_upload = _rep.first
+            douyin_logger.info("[cover] 单封面使用 replace 输入")
+        except Exception:
+            _inputs = cover_locator.locator("input.semi-upload-hidden-input")
+            _n = await _inputs.count()
+            cover_upload = _inputs.last if _n else cover_locator.locator("input[type=file]").last
+            douyin_logger.info(f"[cover] 单封面使用 upload 输入（共 {_n} 个）")
 
         # cover_orientation：landscape=横封面，portrait=竖封面。按用户选择的朝向决定用哪个文件；
         # 该朝向无文件时回退到已有的另一个朝向文件（不改变既有 7 个功能的行为）。
@@ -1154,9 +1319,21 @@ class DouYinVideo(DouYinBaseUploader):
             permissions=["geolocation"],
         )
         context = await set_init_script(context)
+        if self.save_draft:
+            async def block_publish(route):
+                if is_publish_request(route.request.method, route.request.url):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await context.route("**/*", block_publish)
 
         page = await context.new_page()
         await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
+        if self.save_draft:
+            await page.wait_for_timeout(4000)
+            if await page.get_by_text("继续编辑", exact=True).count():
+                await browser.close()
+                raise RuntimeError("此账号已有未完成的抖音草稿，未覆盖；请先处理后再保存新草稿")
         douyin_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}.mp4"))
         douyin_logger.info(_msg("🧭", "小人正在赶往上传主页"))
         await page.wait_for_url("https://creator.douyin.com/creator-micro/content/upload", timeout=90000)
@@ -1199,7 +1376,7 @@ class DouYinVideo(DouYinBaseUploader):
                 raise RuntimeError("抖音视频重新上传后仍未完成，停止填写发布表单")
 
         douyin_logger.info(_msg("✍️", "小人开始填标题、描述和话题"))
-        await self.fill_title_and_description(page, self.title, self.desc or self.title, self.tags)
+        await self.fill_title_and_description(page, self.title, self.desc or self.title, self.tags, verify_title=True)
         douyin_logger.info(_msg("🏷️", f"小人一共贴了 {len(self.tags)} 个话题"))
 
         while True:
@@ -1265,6 +1442,26 @@ class DouYinVideo(DouYinBaseUploader):
         if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_douyin(page, self.publish_date)
 
+        if self.who_can_see == "仅自己可见":
+            # set_who_can_see is best effort, so a private request must be confirmed here.
+            radio = page.locator("label.radio-d4zkru").filter(has_text="仅自己可见").locator("input")
+            if not await radio.is_checked():
+                await browser.close()
+                raise RuntimeError("「仅自己可见」未生效，已停止，未发布")
+
+        if self.save_draft:
+            if self.paid_video:
+                try:
+                    await self._set_paid_video(page)
+                except Exception:
+                    await browser.close()
+                    raise
+            try:
+                self.draft_result = await self._save_draft_and_leave(page, context)
+            finally:
+                await browser.close()
+            return
+
         sms_prompt_logged = False
         while True:
             try:
@@ -1300,7 +1497,17 @@ class DouYinVideo(DouYinBaseUploader):
                 )
                 douyin_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
                 break
-            except Exception:
+            except Exception as exc:
+                if "验证" in str(exc):
+                    # 验证码失败不能吞掉重试：重试会让抖音再发一条短信，用户手上的码随之作废。
+                    shot = os.path.join(BASE_DIR, "logs", "douyin_sms_failed.png")
+                    try:
+                        await page.screenshot(full_page=True, path=shot)
+                    except Exception:
+                        shot = ""
+                    douyin_logger.error(_msg("📱", f"短信验证失败：{exc}；截图 {shot}"))
+                    await browser.close()
+                    raise
                 await self.handle_auto_video_cover(page, random_cover=self.random_cover)
                 douyin_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
                 if self.debug:
@@ -1345,6 +1552,8 @@ class DouYinNote(DouYinBaseUploader):
         cover_orientation: str = "landscape",
         product_link: str = "",
         product_title: str = "",
+        preview_only: bool = False,
+        save_draft: bool = False,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -1352,10 +1561,19 @@ class DouYinNote(DouYinBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            preview_only=preview_only,
         )
+        self.save_draft = bool(save_draft)
+        self.draft_result: dict | None = None
+        self.preview_result: dict | None = None
         self.image_paths = image_paths
         self.note = note or ""
-        self.title = title or (self.note[:30] if self.note else "")
+        if title:
+            from myUtils.douyin_title import validate_douyin_title
+            self.title = validate_douyin_title(title)  # 显式定稿标题：上传前校验，不截断
+        else:
+            # 已知遗留（P1）：未给标题时仍按正文前 30 字推导，待定稿流程确认后再收紧
+            self.title = self.note[:30] if self.note else ""
         self.tags = tags or []
         self.bgm = bgm or ""
         self.declaration = declaration.strip() if declaration and declaration.strip() else None
@@ -1455,6 +1673,71 @@ class DouYinNote(DouYinBaseUploader):
         if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_douyin(page, self.publish_date)
 
+        if self.save_draft:
+            await dismiss_publish_guides(page)
+            await page.get_by_role("button", name="暂存离开", exact=True).dispatch_event("click")
+            await page.wait_for_url("**/content/upload**", timeout=20000)
+            resume = page.get_by_text("继续编辑", exact=True).first
+            await resume.wait_for(state="visible", timeout=20000)
+            self.draft_result = {
+                "success": True,
+                "platform": "douyin",
+                "kind": "note",
+                "saved_as": "draft",
+                "published": False,
+                "image_count": len(self.image_paths),
+                "draft_location": "browser_profile",
+                "how_to_find": "用同一账号状态打开上传页，点击「继续编辑」；不在作品管理列表，也不在其他浏览器中",
+            }
+            return
+
+        if self.preview_only:
+            import time as _time
+            from pathlib import Path as _Path
+            from fastapi_app.core.config import settings as _settings
+
+            await dismiss_publish_guides(page)
+            shot_dir = _Path(_settings.DATA_DIR) / "preview_shots"
+            shot_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = shot_dir / f"douyin_note_preview_{int(_time.time())}.png"
+            try:
+                await page.screenshot(path=str(shot_path), full_page=True)
+            except Exception:
+                shot_path = None
+            readback = await page.evaluate(
+                """() => {
+                    const titleInput = document.querySelector('input[placeholder*="标题"], input[maxlength="20"], input[maxlength="30"]');
+                    const editor = document.querySelector('.zone-container, [contenteditable="true"]');
+                    return {
+                        url: location.href,
+                        title: titleInput ? (titleInput.value || '') : '',
+                        body_text: editor ? (editor.innerText || '').trim() : '',
+                        has_publish_button: Array.from(document.querySelectorAll('button')).some(b => (b.innerText || '').trim() === '发布'),
+                    };
+                }"""
+            )
+            self.preview_result = {
+                "success": True,
+                "platform": "douyin",
+                "kind": "note",
+                "preview_only": True,
+                "published": False,
+                "publish_clicked": False,
+                "image_count": len(self.image_paths),
+                "expected": {
+                    "title": self.title,
+                    "note": self.note,
+                    "tags": list(self.tags),
+                    "declaration": self.declaration,
+                    "location": self.location,
+                },
+                "readback": readback,
+                "screenshot": str(shot_path) if shot_path else "",
+                "message": "抖音图文预览完成，已停在「发布」前，未点击发布",
+            }
+            douyin_logger.warning(_msg("🛑", "preview_only 预览模式：已到图文发布按钮前，跳过最终「发布」点击"))
+            return
+
         while True:
             try:
                 publish_button = page.get_by_role("button", name="发布", exact=True)
@@ -1486,11 +1769,22 @@ class DouYinNote(DouYinBaseUploader):
             permissions=["geolocation"],
         )
         context = await set_init_script(context)
+        if self.save_draft or self.preview_only:
+            async def block_publish(route):
+                if is_publish_request(route.request.method, route.request.url):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await context.route("**/*", block_publish)
 
         upload_success = False
         try:
             page = await context.new_page()
             await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
+            if self.save_draft:
+                await page.wait_for_timeout(4000)
+                if await page.get_by_text("继续编辑", exact=True).count():
+                    raise RuntimeError("此账号已有未完成的抖音草稿，未覆盖；请先处理后再保存新草稿")
             douyin_logger.info(_msg("🧭", "小人正在赶往图文发布页"))
             await page.wait_for_url("https://creator.douyin.com/creator-micro/content/upload", timeout=90000)
 

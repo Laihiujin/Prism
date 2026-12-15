@@ -33,13 +33,15 @@ class BaseRequestModel(BaseModel):
     locate_query: str = "false"
     need_time_list: str = "1"
     pc_libra_divert: str = "Windows"
-    publish_video_strategy_type: str = "2"
+    # 注意：不要再加 publish_video_strategy_type。带上它(=2) 时 USER_POST 仍返回
+    # status_code=0，但 aweme_list 恒为空——平台静默返回空列表而不是报错，
+    # 会让作品采集"成功"地拿到 0 条。已实测：去掉它即恢复正常分页。
     round_trip_time: str = "0"
     show_live_replay_strategy: str = "1"
     time_list_query: str = "0"
     whale_cut_token: str = ""
     update_version_code: str = "170400"
-    msToken: str = TokenManager.gen_real_msToken()
+    msToken: str = ""  # Resolved per request from the selected account, never at import.
 
 
 class BaseLiveModel(BaseModel):
@@ -68,7 +70,7 @@ class BaseLiveModel2(BaseModel):
     sec_user_id: str = ""
     version_code: str = "99.99.99"
     app_id: str = "1128"
-    msToken: str = TokenManager.gen_real_msToken()
+    msToken: str = ""  # Resolved per request from the selected account, never at import.
 
 
 class BaseLoginModel(BaseModel):

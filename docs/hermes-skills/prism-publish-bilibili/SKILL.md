@@ -1,7 +1,7 @@
 ---
 name: prism-publish-bilibili
-description: "Prism B站发布：多方式登录（扫码/短信/账密/Cookie）、校验、单视频与分P（多P）视频发布、稿件级配置（版权/来源/封面/动态）与 CLI/API/MCP 工具契约。"
-version: 1.2.0
+description: "Prism B站发布：存草稿/视频发布/分P、统一封面与创作声明参数、自动路由到原生投稿页、分区、商单规则与读回，与 CLI/API/MCP 工具契约。"
+version: 1.7.0
 author: Prism
 license: MIT
 platforms: [linux, macos, windows]
@@ -14,86 +14,123 @@ prerequisites:
 ---
 # Prism B站发布
 
-在 B站 上发布内容。能力已注册为独立工具，三层自动暴露：**MCP tool**、
-**API**（`POST /api/v1/tool-catalog/<name>`）、**CLI**（`prism tool invoke <name>` / `prism bilibili ...`）。
+> **强制前置：** 执行预览、存草稿或发布前必须先读 `prism-publish-workflow`；本 skill 仅补充 B站字段，不得放宽统一硬门。
 
-## 工具面
+工具三层暴露：MCP、API（`POST /api/v1/tool-catalog/<name>`）、CLI（`prism tool invoke <name> --json-file -`）。
 
-| 能力 | 工具名 |
+## 统一参数（四平台通用，先读）
+
+四个平台的发布/预览/草稿工具都认同一组参数，工具内部翻译成平台原生字段：
+
+| 统一参数 | 含义 |
 |---|---|
-| 视频发布 | `publish_video_to_bilibili` |
-| 分P（多P）发布 | `publish_multipart_to_bilibili` |
-| 图文/笔记发布 | `（B站 不支持图文/笔记发布）` |
-| 登录 | `login_to_bilibili`（本地终端）/ `/api/v1/auth/bilibili/*`（短信/账密/Cookie） |
-| 校验登录态 | `check_account_bilibili` |
+| `cover_landscape` | 横版封面本地路径 |
+| `cover_portrait` | 竖版封面本地路径 |
+| `declaration` | 声明原文（显式给了就用它，覆盖自动） |
+| `auto_declaration` | 默认 `true`：没给 `declaration` 时按素材 `content_labels` 自动选本平台声明 |
+| `content_labels` | 直接给标记数组（如 `["ai_generated"]`），不查素材库 |
+| `file_id` | 素材 ID，用于查内容标记（不给就按视频文件名找素材） |
 
-## 视频发布参数（`publish_video_to_bilibili`）
+- 旧的平台参数名（见本平台映射表）仍可用；新旧同时给且取值不同会报错。
+- **写错封面参数名会直接报错**（不再静默丢弃）。
+- 自动声明：多个标记按 ai_generated → fiction → marketing → opinion 取第一个。
+  没有 `file_id` 且文件名对不上素材时不报错，来源是 `default_no_material`（B站会落到「内容无需标注」）。定稿必须传 `file_id`。
+  查素材库失败（数据库或封面库异常）会直接报错，不再按无标记放行，也不会再返回 `lookup_failed`。
+  成功时 `declaration_source`（B站为 `creation_statement_source`）为 `explicit` / `explicit_labels` / `material_labels` / `default_no_material` / `auto_declaration_off`。
+- 大多数素材含 AI：先 `get_material_content_labels` 确认标了 `ai_generated`，没标就 `set_material_content_labels` 补上或显式传 `declaration`。
 
-通用：`account_file`（账号 cookie json 路径）、`file_path`（本地视频）、`title`（标题）、
-`description`（描述）、`tags`（话题数组）、`schedule`（`YYYY-MM-DD HH:MM`，留空立即发布）、
-`thumbnail`（封面）、`headless`（无头/有头）。
+## 发布通用规则
 
-B站 专属：
+1. 标题、描述、标签**逐字用素材定稿**，不改写、不补话题、不用 Hermes 自动生成的文案。
+2. 默认只做预览 / 存草稿；真发布（含定时）必须有 操作者 对这一条稿件的明确确认。
+3. 工具返回 `success` 只代表流程跑完：发布/存草稿后必须**读回**封面、标签、声明、分区等字段。
+4. 用本平台专用工具，不要用 `use_preset_to_publish` / 前端「用预设发布」：预设路径仍会丢封面、分区、声明（已知缺口）。
+5. 浏览器按【用途】分引擎（2026-11-11 老大定案，preferences.json 保持 Firefox 不改）：
+   - 登录二维码：B站走后端 TV HTTP（出码接口自带）；抖音/快手/视频号/小红书强制 chromium 无头（代码已内置，无需配置）。
+   - 发布：按 `runtime-data/platform-browser-preferences.json`（项目自带 Firefox）。
+   - 访问创作者中心：Firefox（老大实测可打开）。
+6. 日志出现 `Publishing verification watcher ended: …` 而页面上没有验证码时，先停下报告，不要连续重试。
+7. 禁止删除素材、封面、文案历史、预设、账号、草稿和已发稿件。
 
-| 参数 | 说明 |
+## 工具
+
+| 能力 | 工具 |
 |---|---|
-| `tid` | 分区 ID（必填） |
-| `tag` | 独立标签（逗号分隔） |
-| `copyright` | 1=自制（默认）/ 2=转载（走 python 库） |
-| `source` | 转载来源（copyright=2 时建议） |
-| `dynamic` | 粉丝动态文案 |
-| `cover` | 封面：http URL（CLI）或本地图片路径（库上传，自动 cover_up） |
-| `no_reprint` | 1=禁止转载（仅自制稿件生效） |
-| `is_only_self` | 1=仅自己可见（适合发布前自测） |
-| `dolby` / `lossless_music` | 1=杜比音效 / 1=Hi-Res 无损音质 |
+| 存草稿（默认首选） | `save_draft_to_bilibili` |
+| 视频发布（需确认） | `publish_video_to_bilibili` |
+| 分P发布 | `publish_multipart_to_bilibili` |
+| 打开投稿页查看 | `open_creator_publish_page` |
+| 读回已发稿件 | `bilibili_fetch_video_detail`（BV 号） |
+| 登录 / 校验 | `login_to_bilibili` / `check_account_bilibili`（不支持图文） |
 
-> 以上稿件开关与 biliup-rs `Studio` 字段同名，随投稿一起提交（`is_only_self` 已实测生效）。
-| `up_selection_reply` / `up_close_reply` / `up_close_danmu` | 精选评论 / 关闭评论 / 关闭弹幕 |
+## B站映射
 
-> 关闭评论已实测生效（网页接口，对照稿评论开启）；关闭弹幕、精选评论随投稿提交但未实测。
-> 封面传本地路径 / 设置 copyright/source/dynamic 或任一稿件开关时自动切换 python biliup 库路径；
-> 纯 URL 封面 + 默认版权仍走 biliup CLI（历史一致）。
+| 统一参数 | B站字段 | 旧别名 |
+|---|---|---|
+| `cover_landscape` | 按图片比例放入 `cover_16x9`（个人空间）或 `cover_4x3`（首页推荐），比例误差 > 2% 报错 | `cover_16x9`、`cover_4x3`、`cover`/`thumbnail`（单封面） |
+| `cover_portrait` | 无竖封面位：单独给报错，和横封面一起给则忽略并告警 | — |
+| `declaration` | 创作声明 | `creation_statement` |
+| `category` | 新版分区名，如 `科技数码`（库通道 `human_type2=1012`） | 旧 `tid` |
 
-## 分P 发布（`publish_multipart_to_bilibili`）
+两张封面只给一张时，另一张由中心裁切自动派生（返回 `warnings` 里写明）。
 
-参数：`account_file`、`title`（稿件主标题）、`tid`（必填）、`files`（数组，顺序 = P1..Pn；
-每项 `{path, title?}`，title 缺省 = 主标题 + P序号）、`description`/`tags`/`schedule`/
-`copyright`/`source`/`cover`/`dynamic` 及上表稿件开关。走 python biliup 库，一次 submit 整稿；
-任一分P失败则不提交（平台不产生残稿）。
+创作声明原文：`内容无需标注` / `含AI生成内容` / `含虚构演绎内容` / `内容含营销信息` / `个人观点，仅供参考` / `内容为转载`。
+自动映射：ai_generated→含AI生成内容，fiction→含虚构演绎内容，marketing→内容含营销信息，opinion→个人观点，仅供参考；
+无标记/找不到素材/`auto_declaration=false` → `内容无需标注`。`copyright=2`（转载）固定为 `内容为转载`，与其它显式声明冲突会报错。
 
-## 登录（`login_to_bilibili`）
+## 自动路由（`publish_video_to_bilibili`）
 
-必须在本机交互终端 `biliup login`；非交互环境返回失败。也可走账号页统一扫码流程
-（`/api/v1/auth/qrcode/generate?platform=bilibili&account_id=...`）。短信/账密登录已移除，
-B站 脚本发布登录只保留 biliup 终端登录与扫码。
+出现以下任一项时**自动走浏览器原生投稿页**，不用再手动传 `native_page`：
+双封面（含 `cover_landscape`）、`category`、显式声明、`content_labels`、素材标记得出非「无需标注」的声明、`commercial`、`hide_in_space`、`native_page`。
+返回 `routing.native_page` / `routing.reasons` 说明为什么走了哪条路。
 
-## 风控 / 人工验证码（各平台登录通用）
+- **Prism 的原生页自动化还没实现定时**（B站页面本身能否定时**未验证**，不要说成平台不支持）：上述字段和 `schedule` 同时给会直接报错，未提交。
+  大多数素材标了 `ai_generated`，默认就会走原生页 → 含 AI 的稿件目前不能定时。**不要为了定时去掉 AI 声明**，报告给 操作者，等原生页定时实现。
+- 其余情况走 biliup CLI / python 库（单封面、转载 `copyright=2`+`source`、`dynamic`、`is_only_self` 等稿件开关、定时）。
+- 分区必填：`category` 或 `tid` 至少给一个。不要依赖旧 `tid` 默认值（160→「日常」已无效）；用 `category="科技数码"`。
+- `publish_multipart_to_bilibili` 不支持原生页字段（双封面/分区名/声明/商单），传了直接报错。
 
-- 浏览器扫码登录（抖音/快手/小红书/视频号/B站）默认带 `headless=false` 请求
-  `/api/v1/auth/qrcode/generate`，会弹出真实浏览器窗口 —— 平台触发风控时
-  用户在窗口内手动完成滑块/图形验证即可，前端轮询显示「需要手动验证」横幅
-  并**保持会话**（不会 5 分钟超时误杀），完成后自动落库。
-- 适配器（`app_new/platforms/*.py`）在 poll 中发现验证码/风控页时返回
-  `risk_control` 状态；worker 对 `risk_control` 不清理会话。
-- B站短信 `need_recaptcha`：`/sms/send` 返回 `geetest_gt`/`geetest_challenge`，
-  前端内嵌 geetest 滑块，通过后自动调 `/sms/recaptcha` 补发验证码，再凭
-  `sms_token` 走 `/sms/confirm` 登录（无需手动复制/回填）。
-- B站账密 风控（`-105`/`-450`/`-412`）：`/password` 返回 `need_captcha` +
-  `geetest_gt/challenge`，前端内嵌极验，滑块通过后以极验值重提 `/password`；
-  密码通过但需短信时返回 `need_sms`，走短信链后 `/password/sms-confirm`。
-- 前端状态流转：`waiting / scanned / confirmed / expired / failed / risk_control`。
+## CLI 透传：`tid_v2` / `extra_fields`（只在 `publish_video_to_bilibili`）
 
-## 话题与坑
+本机 biliup-cli 1.2.11（`~/.prism/tools/biliup/windows-x86_64/biliup.exe`）原生支持，Prism 原样转成命令行参数：
 
-- 图文不支持；走独立标签 --tag。走 biliup 命令行（非浏览器自动化）或 python 库。
-- 一次输入完整 `#关键词` 再按空格确认/分隔，避免重复 `##`、换行或把多个话题粘成 `#话题1#话题2`。
-- 账号 cookie 文件按 `runtime_home()/cookiesFile/bilibili_<account>.json`。
-- 定时：B站要求 ≥2h 且 ≤15d；python 库路径同样适用。
-- 封面本地图自动裁剪 16:10 后上传（biliup `cover_up`）。
-- 其它通用后端/API 见 `docs/hermes-skills/prism-project-layout/SKILL.md` 与 `POST /api/v1/publish/batch`。
+| 参数 | 转成 | 规则 |
+|---|---|---|
+| `tid_v2` | `--tid-v2 <u32>` | 正整数 1..4294967295；**必须同时给旧 `tid`** |
+| `extra_fields` | `--extra-fields '<JSON>'` | JSON 对象（也接受 JSON 字符串），≤ 8KB |
+
+- 只走 biliup CLI。和这些同时给会**报错**（不静默丢字段）：`category`、双封面/`cover_landscape`、显式声明或素材标记自动声明、`commercial`、`native_page`、`hide_in_space`（原生页）；
+  本地封面、`copyright=2`/`source`、`dynamic`、`is_only_self` 等稿件开关（python 库）。封面要用 http URL。素材含 AI 时不要用这两个参数（AI 声明只在原生页设置），**不要为此去掉声明**。
+- `tid_v2` 与 `category`（分区名）同时给报错；`tid_v2` 和 `human_type2`（1012=科技数码）**对应关系未验证**，工具不换算，不要自己拿 1012 当 tid_v2。
+- `extra_fields` 不能覆盖管理字段（`title`/`desc`/`tid`/`tid_v2`/`dtime`/`is_only_self`/`copyright`/`cover`/`tag`/`aid` 等，及商单 `porder`/`adorder_type`/`commercial`），
+  不能含 cookie/token/csrf/SESSDATA/bili_jct 等凭据（任意层级），违者报错且不回显取值。
+- 可以和 `schedule`（`--dtime`）一起用。CLI 帮助写的是定时须距提交 > 4 小时，比 2 小时校验更严，定时至少留 4 小时以上。
+- **透传 ≠ 已验证支持**：AI 声明、4:3 封面、商单等字段经 `extra_fields` 发出后B站是否采纳**未验证**；返回 `cli_forwarded` + `unverified`，发布后必须用 `bilibili_fetch_video_detail` 读回。
+  已实测可用的商单、AI 声明、双封面仍走原生页。存草稿和分P工具不接受这两个参数（报错）。
+
+## 商单（务必遵守）
+
+- 参数：`commercial=true`，`commercial_tab`（`视频带货` 默认 / `花火官方合作` / `其他`），`commercial_option`（视频带货默认 `投稿后再添加商品`），
+  `其他` 须同时给 `commercial_industry` / `commercial_brand`（须 B站已备案，如 `示例品牌`）/ `commercial_form`（如 `定制软广`），文字与页面完全一致。
+- **商单与仅自己可见互斥**，同时传直接报错。
+- **发布后商单锁定**：无法再改私密、无法去掉商单 → 发布前确认 操作者 要公开。
+- **带商单存草稿不可靠**：重开草稿可能提示花火商单已失效并移除；看 `readback.commercial_checked` / `readback.reopen_notices`，从草稿投稿前要在页面重新勾选。
+- 投稿前检查封面上传响应（双封面须 2 次成功），否则不投稿。投稿后**没有自动读回**：用 `bilibili_fetch_video_detail` 读回封面、标签、分区、声明、商单。
+
+## 存草稿（`save_draft_to_bilibili`）
+
+走原生页只点「存草稿」，拦截投稿接口，回读草稿并在 `mismatches` 列出未生效字段（`success` 只在全部生效时为真）。
+支持统一参数、`category`、`matrix_covers`（最多 5 组 `{cover_4x3, cover_16x9}`）、`only_self`（注意发布工具叫 `is_only_self`）、`commercial*`、`watermark`、`close_danmu`、`close_reply`、`selection_reply`。
+草稿不保存 copyright（按声明推断）；草稿箱上限 30 条：`https://member.bilibili.com/platform/upload-manager/article?group=draft`。
+
+## 坑
+
+- 判断登录用创作者中心页面（`open_creator_publish_page` + 截图），不要信 `check_account_bilibili`（biliup token 过期也会 false）。
+- 定时须 ≥2h 且 ≤15d；标题 ≤ 80 字；标签只用定稿（例：`示例品牌产品`、`示例旗舰产品`、`双摄守护一眼AI心`、`解锁品质生活`）。
+- 登录：本机终端 `biliup login` 或账号页扫码（`/api/v1/auth/qrcode/generate?platform=bilibili`）；风控时在弹出窗口手动过验证。
 
 ## 安全基线
 
-- 抖音 `preview=true` 预览模式跑到「发布」前停，绝不真正发布。
-- 禁止在生产使用 `app_new/platforms/douyin_http.py`（纯 HTTP 逆向，仅本地开发）。
-- 不提交任何本地数据（cookies、指纹、代理、数据库、日志）到 Git。
+- 真发布前必须拿到 操作者 的明确确认；不得删除任何素材、封面、预设、账号、草稿或已发稿件。
+- 不提交本地数据（cookies、指纹、代理、数据库、日志）到 Git。
+- 其它后端/API 见 `docs/hermes-skills/prism-project-layout/SKILL.md`。

@@ -4,12 +4,13 @@ import { Suspense, startTransition, useCallback, useEffect, useMemo, useRef, use
 import NextImage from "next/image"
 import { useSearchParams } from "next/navigation"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { ExternalLink, Loader2, Plus, QrCode, RefreshCcw, MonitorSmartphone, Search } from "lucide-react"
+import { ExternalLink, KeyRound, Loader2, Plus, QrCode, RefreshCcw, MonitorSmartphone, Search, RotateCcw } from "lucide-react"
 
 import { AccountEnvironmentSheet } from "@/components/account-environment-sheet"
 import { TwitterBindPanel } from "@/components/account/twitter-bind-panel"
 import { LoginIdentityQr } from "@/components/account/login-identity-qr"
 import { RemoteLoginView } from "@/components/account/remote-login-view"
+import { WeiboQrcodeLogin } from "@/components/account/weibo-qrcode-login"
 
 import {
   AlertDialog,
@@ -37,11 +38,13 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/ui/use-toast"
 import { DataTable } from "@/components/ui/data-table"
 import { backendBaseUrl } from "@/lib/env"
 import { formatBeijingDateTime } from "@/lib/time"
 import { type Account, type PlatformKey } from "@/lib/mock-data"
+import { WechatMpLogin } from "./wechat-mp-login"
 import { type ColumnDef } from "@tanstack/react-table"
 import { Progress } from "@/components/ui/progress"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -58,6 +61,7 @@ const platformTabs: { label: string; value: PlatformKey }[] = [
   { label: "TikTok", value: "tiktok" },
   { label: "YouTube", value: "youtube" },
   { label: "推特", value: "twitter" },
+  { label: "微博", value: "weibo" },
 ]
 
 const platformLabelMap: Record<PlatformKey, string> = {
@@ -70,6 +74,7 @@ const platformLabelMap: Record<PlatformKey, string> = {
   tiktok: "TikTok",
   youtube: "YouTube",
   twitter: "推特",
+  weibo: "微博",
 }
 
 function describeApiError(value: unknown): string {
@@ -105,6 +110,7 @@ const platformTypeMap: Record<PlatformKey, string> = {
   tiktok: "6",
   youtube: "7",
   twitter: "9",
+  weibo: "10",
 }
 
 const statusMap: Record<string, { label: string; variant: "default" | "secondary" | "destructive" | "outline" }> = {
@@ -130,11 +136,24 @@ interface AccountFormState {
   id?: string
   name: string
   platform: PlatformKey
+  userId?: string
+  // 编辑已有账号时：改的是账号名还是备注（新增账号不使用这两个字段）
+  editTarget: "name" | "note"
+  note: string
 }
 
 interface LoginStatusDetail {
   account_id?: string
   login_status?: string
+}
+
+// 检测请求本身失败（后端/Worker 未启动等）时的提示文案；此时不改动任何账号状态
+function describeCheckError(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e)
+  if (/Failed to fetch|NetworkError|ECONNREFUSED|503|502|无法连接/i.test(msg)) {
+    return "后端服务未启动或无法连接（Automation Worker :7001），账号状态未更新"
+  }
+  return `${msg}（账号状态未更新）`
 }
 
 function AccountPageContent() {
@@ -147,7 +166,7 @@ function AccountPageContent() {
   )
   const visiblePlatformOptions = useMemo(
     () =>
-      (["kuaishou", "douyin", "channels", "xiaohongshu", "bilibili", "tiktok", "youtube", "twitter"] as PlatformKey[]).filter(
+      (["kuaishou", "douyin", "channels", "xiaohongshu", "bilibili", "tiktok", "youtube", "twitter", "weibo"] as PlatformKey[]).filter(
         (key) => isVisible(key)
       ),
     [isVisible]
@@ -183,22 +202,48 @@ function AccountPageContent() {
   })
 
   useEffect(() => {
-    console.log("API Response:", accountResponse)
     if (error) console.error("API Error:", error)
   }, [accountResponse, error])
 
   const [accounts, setAccounts] = useState<Account[]>([])
   const [keyword, setKeyword] = useState("")
+  const [addingWechatMp, setAddingWechatMp] = useState(false)
   const [activeTab, setActiveTab] = useState<PlatformKey>("all")
   const [isSyncing, setIsSyncing] = useState(false)
   const [isStatusChecking, setIsStatusChecking] = useState(false)
+  // 编辑弹窗「还原账号名」进行中
+  const [restoringName, setRestoringName] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [showCookieImport, setShowCookieImport] = useState(false)
+  const [cookieImportOpen, setCookieImportOpen] = useState(false)
+  const [cookieImportPlatform, setCookieImportPlatform] = useState("douyin")
+  const [cookieImportName, setCookieImportName] = useState("")
+  const [cookieImportRemark, setCookieImportRemark] = useState("")
+  const [cookieImportText, setCookieImportText] = useState("")
+  const [cookieImporting, setCookieImporting] = useState(false)
+
+  useEffect(() => {
+    const syncFlag = () => {
+      try {
+        setShowCookieImport(window.localStorage.getItem("prism.account.showCookieImport") === "1")
+      } catch {
+        setShowCookieImport(false)
+      }
+    }
+    syncFlag()
+    window.addEventListener("storage", syncFlag)
+    window.addEventListener("prism:cookie-import-toggle", syncFlag)
+    return () => {
+      window.removeEventListener("storage", syncFlag)
+      window.removeEventListener("prism:cookie-import-toggle", syncFlag)
+    }
+  }, [])
   const [envSheet, setEnvSheet] = useState<{ open: boolean; account: Account | null }>({ open: false, account: null })
-  const [formState, setFormState] = useState<AccountFormState>({ name: "", platform: "kuaishou" })
+  const [formState, setFormState] = useState<AccountFormState>({ name: "", platform: "kuaishou", editTarget: "name", note: "" })
   // 新绑定账号在本次弹窗会话内的稳定 ID（用于短信/Cookie 导入等需要 account_id 的路径）
   const [bindAccountId, setBindAccountId] = useState<string>(`account_${Date.now()}`)
-  // TikTok/YouTube 不支持扫码，走浏览器登录 / 从本机 Chrome 导入
-  const isQrPlatform = formState.platform !== "tiktok" && formState.platform !== "youtube" && formState.platform !== "twitter"
+  // TikTok/YouTube/微博不支持扫码，走浏览器登录 / 从本机 Chrome 导入
+  const isQrPlatform = formState.platform !== "tiktok" && formState.platform !== "youtube" && formState.platform !== "twitter" && formState.platform !== "weibo"
   const [bindingStatus, setBindingStatus] = useState<"idle" | "pending" | "code" | "logging_in" | "browser" | "success" | "error">("idle")
   const [qrImage, setQrImage] = useState<string | null>(null)
   // 风控/人工验证提示（扫码轮询返回 risk_control 时展示；验证完成后清空）
@@ -210,13 +255,62 @@ function AccountPageContent() {
   const [platformVerificationOpen, setPlatformVerificationOpen] = useState(false)
   const [smsMessage, setSmsMessage] = useState("")
   const [loginMode, setLoginMode] = useState<"qrcode" | "sms">("qrcode")
+  // 微博新增「扫码登录」入口：默认扫码，可切回原有的本机浏览器登录；其它平台不受影响
+  const [weiboLoginMode, setWeiboLoginMode] = useState<"qrcode" | "browser">("qrcode")
+  const isWeiboQrLogin = formState.platform === "weibo" && weiboLoginMode === "qrcode"
+  const usesQrFlow = isQrPlatform || isWeiboQrLogin
   const [loginRole, setLoginRole] = useState<"creator" | "mcn">("creator")
   const [loginPhone, setLoginPhone] = useState("")
   const supportsSmsLogin = ["douyin", "kuaishou", "xiaohongshu", "bilibili"].includes(formState.platform)
+  const isSmsLogin = loginMode === "sms" && supportsSmsLogin
+  const isSmsPhoneValid = /^1[0-9]{10}$/.test(loginPhone)
   const [youtubeChannelInput, setYoutubeChannelInput] = useState("")
   const [youtubeResolved, setYoutubeResolved] = useState<{ channel_id: string; name?: string; original_name?: string; avatar?: string } | null>(null)
   const [youtubeResolving, setYoutubeResolving] = useState(false)
   const { toast } = useToast()
+
+  const handleCookieImport = useCallback(async () => {
+    const text = cookieImportText.trim()
+    if (!text) {
+      toast({ title: "请粘贴 Cookie 内容", variant: "destructive" })
+      return
+    }
+    setCookieImporting(true)
+    try {
+      const response = await fetch("/api/v1/accounts/import-cookie", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform: cookieImportPlatform,
+          cookie_text: text,
+          name: cookieImportName.trim(),
+          remark: cookieImportRemark.trim(),
+        }),
+      })
+      const payload = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(typeof payload?.detail === "string" ? payload.detail : `导入失败（${response.status}）`)
+      }
+      toast({
+        title: "导入成功",
+        description: payload?.message || "账号已添加到当前工作空间",
+      })
+      setCookieImportText("")
+      setCookieImportName("")
+      setCookieImportRemark("")
+      setCookieImportOpen(false)
+      await queryClient.invalidateQueries({ queryKey: ["accounts"] })
+      void refetch()
+    } catch (err) {
+      toast({
+        title: "导入 Cookie 失败",
+        description: err instanceof Error ? err.message : "请检查 Cookie 格式后重试",
+        variant: "destructive",
+      })
+    } finally {
+      setCookieImporting(false)
+    }
+  }, [cookieImportName, cookieImportPlatform, cookieImportRemark, cookieImportText, queryClient, refetch, toast])
   const keywordInputRef = useRef<HTMLInputElement | null>(null)
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -224,6 +318,8 @@ function AccountPageContent() {
   const loginAccountIdRef = useRef<string | null>(null)
   const selectedLoginAccountRef = useRef<{ account_id: string; name: string; avatar: string } | null>(null)
   const smsLoginStartedRef = useRef<number | null>(null)
+  const smsActionRef = useRef<object | null>(null)
+  const smsRevisionRef = useRef(0)
 
   const stopPolling = useCallback((preserveSession = false) => {
     if (pollIntervalRef.current) {
@@ -236,6 +332,9 @@ function AccountPageContent() {
     }
     if (!preserveSession) {
       activeSessionRef.current = null
+      smsActionRef.current = null
+      smsRevisionRef.current++
+      setSmsBusy(false)
       sessionStorage.removeItem("prism-active-login")
     }
     smsLoginStartedRef.current = null
@@ -246,8 +345,11 @@ function AccountPageContent() {
 
   const handleSmsAction = async (action: "request" | "resend" | "submit" | "select_account", accountChoice?: string) => {
     const sessionId = activeSessionRef.current
-    if (!sessionId || smsBusy) return
-    if (action === "select_account") {
+    if (!sessionId || smsActionRef.current) return
+    const operation = {}
+    smsActionRef.current = operation
+    smsRevisionRef.current++
+    if (action === "select_account" && formState.platform !== "channels") {
       selectedLoginAccountRef.current = smsVerification?.accounts?.find(account => account.account_id === accountChoice) || null
       const saved = sessionStorage.getItem("prism-active-login")
       if (saved) {
@@ -266,21 +368,28 @@ function AccountPageContent() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, action, ...(action === "submit" ? { code: smsCode } : {}), ...(action === "select_account" ? { account_choice: accountChoice } : {}) }),
       })
-      const result = await response.json()
+      const result = await response.json().catch(() => null)
       if (activeSessionRef.current !== sessionId) return
+      if (!result || typeof result !== "object") throw new Error("登录服务暂不可用，短信操作结果未确认。请先查看手机或登录窗口，系统不会自动重发。")
       if (!response.ok || !result.success) throw new Error(describeApiError(result.detail || result.error || "短信验证失败"))
+      if ((action === "request" || action === "resend") && result.verification) {
+        setSmsVerification(result.verification)
+      }
       setSmsMessage(result.message)
       if (action === "submit") setSmsCode("")
     } catch (error) {
       if (activeSessionRef.current === sessionId) {
-        setSmsMessage(error instanceof Error ? error.message : "短信验证失败，请重试")
+        setSmsMessage(error instanceof TypeError ? "登录服务连接中断，短信操作结果未确认。请先查看手机或登录窗口。" : error instanceof Error ? error.message : "短信验证失败，请查看登录窗口")
         if (action === "submit" || action === "select_account") {
           smsLoginStartedRef.current = null
           setBindingStatus("code")
         }
       }
     } finally {
-      setSmsBusy(false)
+      if (smsActionRef.current === operation) {
+        smsActionRef.current = null
+        setSmsBusy(false)
+      }
     }
   }
 
@@ -345,12 +454,12 @@ function AccountPageContent() {
     })
   }, [accounts, activeTab, keyword])
 
+  // 只应用后端真实返回的检测结果；请求失败或未返回的账号保持原状态，不擅自改成「检测失败」
   const applyLoginStatusDetails = useCallback((details: LoginStatusDetail[] | undefined) => {
-    if (!Array.isArray(details) || details.length === 0) return
-
+    const list = Array.isArray(details) ? details : []
     const detailMap = new Map(
-      details
-        .filter((item) => item?.account_id && item?.login_status && item.login_status !== "error")
+      list
+        .filter((item) => item?.account_id && item?.login_status)
         .map((item) => [String(item.account_id), String(item.login_status)])
     )
 
@@ -368,8 +477,30 @@ function AccountPageContent() {
     })
   }, [])
 
+  // 检测结果汇总提醒：掉线 / 检测失败都要明确提示
+  const notifyLoginCheckResult = useCallback((details: LoginStatusDetail[] | undefined) => {
+    const list = Array.isArray(details) ? details : []
+    const nameOf = (id: string) => accounts.find((a) => a.id === id)?.name || id
+    const expired = list.filter((d) => d.login_status === "session_expired").map((d) => nameOf(String(d.account_id)))
+    const failed = list.filter((d) => d.login_status === "error").map((d) => nameOf(String(d.account_id)))
+    if (expired.length) {
+      toast({ variant: "destructive", title: `${expired.length} 个账号已掉线`, description: `${expired.join("、")}，请重新登录` })
+      if (typeof window !== "undefined" && "Notification" in window) {
+        const send = () => new Notification("Prism 账号掉线提醒", { body: `${expired.join("、")} 已掉线，请重新登录` })
+        if (Notification.permission === "granted") send()
+        else if (Notification.permission !== "denied") Notification.requestPermission().then((p) => { if (p === "granted") send() })
+      }
+    }
+    if (failed.length) {
+      toast({ variant: "destructive", title: `${failed.length} 个账号检测失败`, description: `${failed.join("、")}，请稍后重试或重新登录` })
+    }
+    if (!expired.length && !failed.length) {
+      toast({ variant: "success", title: "检测完成", description: "所检测账号均在线" })
+    }
+  }, [accounts, toast])
+
   const resetDialogState = () => {
-    setFormState({ id: undefined, name: "", platform: "kuaishou" })
+    setFormState({ id: undefined, name: "", platform: "kuaishou", userId: undefined, editTarget: "name", note: "" })
     setBindAccountId(`account_${Date.now()}`)
     setBindingStatus("idle")
     setQrImage(null)
@@ -380,16 +511,25 @@ function AccountPageContent() {
   }
 
   const openEditDialog = (account: Account) => {
+    const note = (account as any).note
     setFormState({
       id: account.id,
-      name: (account as any).note || account.name,
-      platform: account.platform
+      // 账号：列表里展示的就是「自定义名 / 平台原始名」，不做 note 兜底（旧版把 note 当账号名，导致保存时把备注写成账号名）
+      name: account.original_name || account.name,
+      platform: account.platform,
+      userId: (account as any).user_id || "",
+      editTarget: "name",
+      note: !note || note === "\u002d" || String(note).startsWith("account_") ? "" : String(note),
     })
     setBindingStatus("success")
     setDialogOpen(true)
   }
 
   const startBinding = async () => {
+    if (isSmsLogin && !isSmsPhoneValid) {
+      toast({ variant: "destructive", title: "手机号格式不正确", description: "请输入 11 位中国大陆手机号。" })
+      return
+    }
     if (loginMode === "qrcode" && activeSessionRef.current && loginAccountIdRef.current) {
       const sessionId = activeSessionRef.current
       stopPolling(true)
@@ -399,6 +539,19 @@ function AccountPageContent() {
     }
     await cancelBinding()
     if (formState.platform === "twitter") return  // 推特走专用绑定面板（TwitterBindPanel）
+    if (formState.platform === "weibo") {
+      if (weiboLoginMode === "browser") {
+        // 微博浏览器手动登录（也可从本机 Chrome 导入）
+        setBindingStatus("pending")
+        await startBrowserLogin("browser")
+        return
+      }
+      // 微博扫码登录：取码 / 轮询 / 入库由 WeiboQrcodeLogin 组件负责，这里只切到二维码视图
+      setBindingStatus("code")
+      setQrImage(null)
+      setRiskNotice(null)
+      return
+    }
     if (formState.platform === "tiktok" || formState.platform === "youtube") {
       setBindingStatus("pending")
       await startApiLogin(formState.name || bindAccountId)
@@ -427,6 +580,7 @@ function AccountPageContent() {
         tiktok: "tiktok",
         youtube: "youtube",
         twitter: "twitter",
+        weibo: "weibo",
       }
 
       const platform = platformMap[formState.platform]
@@ -447,15 +601,18 @@ function AccountPageContent() {
     }
   }
 
-  const startBrowserLogin = async () => {
+  // 微博/TikTok/YouTube 浏览器登录：start 打开本机浏览器等待手动登录；import-chrome 导入本机 Chrome 已登录 Cookie
+  const startBrowserLogin = async (mode: "browser" | "import-chrome" = "browser") => {
     const loginId = formState.name || `account_${Date.now()}`
+    const browserPlatforms: PlatformKey[] = ["tiktok", "youtube", "weibo"]
+    const platform = browserPlatforms.includes(formState.platform) ? formState.platform : "tiktok"
     try {
       setBindingStatus("pending")
       setQrImage(null)
 
-      const platform = formState.platform === "youtube" ? "youtube" : "tiktok"
+      const endpoint = mode === "import-chrome" ? "import-chrome" : "start"
       const res = await fetch(
-        `${backendBaseUrl}/api/v1/auth/login/browser/start?platform=${platform}&account_id=${encodeURIComponent(loginId)}`,
+        `${backendBaseUrl}/api/v1/auth/login/browser/${endpoint}?platform=${platform}&account_id=${encodeURIComponent(loginId)}`,
         { method: "POST" }
       )
       let data: any = null
@@ -500,14 +657,16 @@ function AccountPageContent() {
             setBindingStatus("success")
             toast({
               variant: "success",
-              title: "登录成功",
-              description: "账号已绑定并同步。",
+              title: mode === "import-chrome" ? "导入成功" : "登录成功",
+              description: platform === "weibo"
+                ? "微博账号已绑定；如数据回收提示缺少 uid，请在账号「编辑」里补填微博 uid。"
+                : "账号已绑定并同步。",
             })
             await queryClient.invalidateQueries({ queryKey: ["accounts"] })
             await refetch()
             setTimeout(() => {
               setDialogOpen(false)
-              setFormState({ id: "", name: "", platform: "kuaishou" })
+              setFormState({ id: "", name: "", platform: "kuaishou", userId: "", editTarget: "name", note: "" })
               setBindingStatus("idle")
             }, 500)
           } else if (statusData.status === "failed") {
@@ -567,7 +726,7 @@ function AccountPageContent() {
     }
   }
 
-  const resumeLoginPolling = (sessionId: string, initialVerification: typeof smsVerification = null) => {
+  const resumeLoginPolling = (sessionId: string, initialVerification: typeof smsVerification = null, binding = { platform: formState.platform, mode: loginMode }) => {
       stopPolling()
       activeSessionRef.current = sessionId
       setBindingStatus("code")
@@ -576,14 +735,16 @@ function AccountPageContent() {
       setSmsVerification(initialVerification)
       let pollInFlight = false
       pollIntervalRef.current = setInterval(async () => {
-        if (pollInFlight || activeSessionRef.current !== sessionId) return
+        if (pollInFlight || activeSessionRef.current !== sessionId || smsActionRef.current) return
         pollInFlight = true
         const pollStartedAt = Date.now()
+        const smsRevision = smsRevisionRef.current
         try {
           if (activeSessionRef.current !== sessionId) return
           const statusRes = await fetch(`${backendBaseUrl}/api/v1/auth/qrcode/poll?session_id=${sessionId}`)
+          if (activeSessionRef.current !== sessionId || smsRevision !== smsRevisionRef.current) return
           if (!statusRes.ok) {
-            if (statusRes.status === 404) {
+            if (statusRes.status === 404 || (statusRes.status === 409 && binding.platform === "douyin" && binding.mode === "sms")) {
               stopPolling()
               setBindingStatus("error")
               return
@@ -591,7 +752,7 @@ function AccountPageContent() {
             throw new Error(`Status ${statusRes.status}`)
           }
           const statusData = await statusRes.json()
-          if (activeSessionRef.current !== sessionId) return
+          if (activeSessionRef.current !== sessionId || smsRevision !== smsRevisionRef.current) return
           if (statusData.data?.verification) {
             setSmsVerification(statusData.data.verification)
             if (statusData.data.verification.stage === "platform_verification" && !identityStageSeenRef.current) {
@@ -603,13 +764,23 @@ function AccountPageContent() {
               setBindingStatus("code")
             }
           }
-          if (smsLoginStartedRef.current !== null && pollStartedAt > smsLoginStartedRef.current && statusData.data?.verification?.error) {
+          const submitStarted = smsLoginStartedRef.current
+          if (submitStarted !== null && pollStartedAt > submitStarted && (
+            statusData.data?.verification?.error ||
+            (pollStartedAt - submitStarted >= 15000 && statusData.data?.verification?.stage === "code")
+          )) {
+            if (!statusData.data?.verification?.error) setSmsMessage("平台尚未确认验证，请查看原登录窗口。系统未自动重复提交。")
             smsLoginStartedRef.current = null
             setBindingStatus("code")
           }
           if (statusData.status !== "risk_control") setRiskNotice(null)
 
           if (statusData.status === 'confirmed') {
+            if (binding.platform === "douyin" && binding.mode === "sms" && statusData.data?.binding_saved !== true) {
+              stopPolling()
+              setBindingStatus("error")
+              return
+            }
             setBindingStatus("logging_in")
             setQrImage("")
             const selected = selectedLoginAccountRef.current
@@ -647,7 +818,7 @@ function AccountPageContent() {
 
             setTimeout(() => {
               setDialogOpen(false)
-              setFormState({ id: "", name: "", platform: "kuaishou" })
+              setFormState({ id: "", name: "", platform: "kuaishou", editTarget: "name", note: "" })
               setBindingStatus("idle")
               toast({
                 variant: "success",
@@ -671,8 +842,8 @@ function AccountPageContent() {
             setBindingStatus("error")
             toast({
               variant: "destructive",
-              title: "QR expired",
-              description: "Please get a new QR code.",
+              title: isSmsLogin ? "短信登录会话已过期" : "二维码已过期",
+              description: isSmsLogin ? "请重新开始短信登录。" : "请重新获取二维码。",
             })
           } else if (statusData.status === 'failed') {
             stopPolling()
@@ -701,8 +872,8 @@ function AccountPageContent() {
           setRiskNotice(null)
           toast({
             variant: "destructive",
-            title: "Login timeout",
-            description: "Please get a new QR code.",
+            title: "登录超时",
+            description: isSmsLogin ? "请重新开始短信登录。" : "请重新获取二维码。",
           })
         }, 300000)
       }
@@ -714,14 +885,14 @@ function AccountPageContent() {
     if (saved) {
       try {
         const session = JSON.parse(saved)
-        if (typeof session.id === "string" && session.mode === "sms") {
-          setLoginMode("sms")
+        if (typeof session.id === "string" && (session.mode === "sms" || (session.mode === "qrcode" && session.platform === "channels"))) {
+          setLoginMode(session.mode === "sms" ? "sms" : "qrcode")
           setLoginRole(session.role === "mcn" ? "mcn" : "creator")
           selectedLoginAccountRef.current = session.selected || null
           if (session.accountId) { setBindAccountId(session.accountId); loginAccountIdRef.current = session.accountId }
           setFormState(previous => ({ ...previous, platform: session.platform }))
           setDialogOpen(true)
-          resumeLoginPolling(session.id)
+          resumeLoginPolling(session.id, null, { platform: session.platform, mode: session.mode })
           sessionStorage.setItem("prism-active-login", saved)
         }
       } catch { sessionStorage.removeItem("prism-active-login") }
@@ -753,6 +924,7 @@ function AccountPageContent() {
         tiktok: "tiktok",
         youtube: "youtube",
         twitter: "twitter",
+        weibo: "weibo",
       }
 
       const platform = platformMap[formState.platform]
@@ -798,22 +970,32 @@ function AccountPageContent() {
 
   const handleSaveAccount = async () => {
     if (formState.id) {
-      try {
-        const payload = {
-          id: formState.id,
-          type: Number(platformTypeMap[formState.platform]),
-          userName: formState.name,
+      // 只提交这次真正在改的那一项，避免把「备注」写到「账号名」（或反过来）
+      const updates: Record<string, string> = {}
+      const editedValue = (formState.editTarget === "name" ? formState.name : formState.note).trim()
+      if (formState.editTarget === "name") {
+        if (!editedValue) {
+          toast({ variant: "destructive", title: "账号名不能为空", description: "如只想清掉自定义名，请点击「还原账号名」" })
+          return
         }
+        updates.name = editedValue
+      } else {
+        updates.note = editedValue
+      }
+      // 微博数据回收依赖 uid，编辑时允许补填/修改（仅微博展示该输入框）
+      const uid = (formState.userId || "").trim()
+      if (formState.platform === "weibo" && uid) updates.user_id = uid
+      try {
         const response = await fetch(`${backendBaseUrl}/api/v1/accounts/${formState.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: formState.name
-          }),
+          body: JSON.stringify(updates),
         })
         if (!response.ok) throw new Error("update failed")
-        toast({ variant: "success", title: "账号信息已更新", description: `${formState.name || '账号'} 已完成修改` })
+        const targetLabel = formState.editTarget === "name" ? "账号名" : "备注"
+        toast({ variant: "success", title: `${targetLabel}已更新`, description: editedValue || "已清空" })
         setDialogOpen(false)
+        await queryClient.invalidateQueries({ queryKey: ["accounts"] })
         await refetch()
       } catch (error) {
         console.error(error)
@@ -824,8 +1006,10 @@ function AccountPageContent() {
 
     if (bindingStatus !== "success") {
       toast({
-        title: "等待扫码完成",
-        description: "请先点击“获取二维码”并在手机端确认登录",
+        title: "等待登录完成",
+        description: usesQrFlow
+          ? "请先点击“获取二维码”并在手机端确认登录"
+          : "请先点击“浏览器登录”并在本机浏览器中完成登录",
       })
       return
     }
@@ -834,6 +1018,35 @@ function AccountPageContent() {
     setDialogOpen(false)
     await refetch()
     toast({ variant: "success", title: "账号绑定成功", description: `${nickname} 已加入矩阵` })
+  }
+
+  // 还原账号名：从该账号自己的登录信息里重新解析平台显示名，不再使用自定义名
+  const handleRestoreAccountName = async () => {
+    if (!formState.id || restoringName) return
+    setRestoringName(true)
+    try {
+      const response = await fetch(`${backendBaseUrl}/api/v1/accounts/${encodeURIComponent(formState.id)}/restore-name`, {
+        method: "POST",
+      })
+      const payload = await response.json().catch(() => ({}))
+      if (!response.ok || payload?.success === false) {
+        throw new Error(payload?.detail || payload?.message || `还原失败（HTTP ${response.status}）`)
+      }
+      const restored = String(payload?.data?.name || "")
+      setFormState((prev) => ({ ...prev, name: restored, editTarget: "name" }))
+      toast({ variant: "success", title: "已还原为平台原始账号名", description: restored || formState.name })
+      await queryClient.invalidateQueries({ queryKey: ["accounts"] })
+      await refetch()
+    } catch (error) {
+      console.error("Restore account name error:", error)
+      toast({
+        variant: "destructive",
+        title: "还原失败",
+        description: error instanceof Error ? error.message : "请稍后再试，或手动填写账号名",
+      })
+    } finally {
+      setRestoringName(false)
+    }
   }
 
   const handleDelete = async (id: string) => {
@@ -897,17 +1110,18 @@ function AccountPageContent() {
       const openResult = await openResponse.json().catch(() => ({}))
 
       if (!openResponse.ok || !openResult?.success) {
-        throw new Error(openResult?.detail || openResult?.message || "启动 Chromium 失败")
+        const reason = [openResult?.detail, openResult?.message, openResult?.error].find(value => typeof value === "string" && value.trim())
+        throw new Error(reason || (openResponse.ok ? "浏览器服务未确认会话创建" : "浏览器启动失败（HTTP " + openResponse.status + "）"))
       }
 
       const sessionId = openResult?.data?.session_id
       if (typeof sessionId !== "string" || !sessionId) throw new Error("浏览器未返回可连接的会话")
-      sessionStorage.setItem("prism-active-browser", JSON.stringify({ id: sessionId, platform: account.platform, kind: "creator" }))
+      sessionStorage.setItem("prism-active-browser", JSON.stringify({ id: sessionId, platform: account.platform, kind: "creator", name: account.name, accountId: account.id }))
       window.dispatchEvent(new Event("prism-browser-open"))
-      toast({ title: "创作者中心已连接", description: "正在远程浏览器面板中显示" })
+      toast({ title: "创作者中心会话已创建", description: "正在等待远程浏览器首帧" })
     } catch (e) {
       console.error("Open Creator Center Error:", e)
-      toast({ variant: "destructive", title: "打开失败", description: String(e) })
+      toast({ variant: "destructive", title: "打开失败", description: e instanceof Error ? e.message : String(e) })
     }
   }
 
@@ -920,19 +1134,18 @@ function AccountPageContent() {
         body: JSON.stringify({ account_ids: [accountId] })
       })
 
-      if (!response.ok) {
-        throw new Error("check login status failed")
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok || !result.success) {
+        throw new Error(result.detail || result.error || result.message || `请求失败 (${response.status})`)
       }
 
-      const result = await response.json()
-
-      if (result.success) {
-        applyLoginStatusDetails(result.details)
-        await queryClient.invalidateQueries({ queryKey: ["accounts"] })
-        await refetch()
-      }
+      applyLoginStatusDetails(result.details)
+      notifyLoginCheckResult(result.details)
+      await queryClient.invalidateQueries({ queryKey: ["accounts"] })
+      await refetch()
     } catch (e) {
       console.error("Check Login Status Error:", e)
+      toast({ variant: "destructive", title: "检测请求失败", description: describeCheckError(e) })
     }
   }
 
@@ -944,15 +1157,18 @@ function AccountPageContent() {
       cell: ({ row }) => {
         const originalName = (row.original as any).original_name || row.original.name
         const displayName = originalName || row.original.name
+        // 自定义名（name）与平台原始名（original_name）不同时，用一行小字标出原始名
+        const customName = row.original.name
+        const isWechatMp = String(row.original.platform) === "wechat_mp"
 
         return (
           <div className="flex items-center gap-3">
-            <img
+            {isWechatMp && !row.original.avatar ? <span aria-hidden="true" className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-border/70 bg-card text-xs">微</span> : <img
               src={row.original.avatar || `https://api.dicebear.com/9.x/identicon/svg?seed=${encodeURIComponent(row.original.name)}`}
               alt={row.original.name}
               referrerPolicy="no-referrer"
               className="h-10 w-10 shrink-0 rounded-full border border-border/70 bg-card object-cover p-0.5"
-            />
+            />}
             <div className="flex flex-col">
               <TooltipProvider delayDuration={150}>
                 <Tooltip>
@@ -971,6 +1187,11 @@ function AccountPageContent() {
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
+              {customName !== displayName && customName && (
+                <span className="text-[11px] text-muted-foreground" title={`原平台名：${displayName}`}>
+                  原名 {displayName}
+                </span>
+              )}
             </div>
           </div>
         )
@@ -1032,7 +1253,13 @@ function AccountPageContent() {
       cell: ({ row }) => (
         <div className="flex justify-start">
           <Badge className="border-none bg-black text-xs hover:bg-accent/60">
-            {platformLabelMap[row.original.platform] ?? row.original.platform}
+            {String(row.original.platform) === "wechat_mp"
+              ? (String((row.original as any).note || "").includes("服务号")
+                  ? "微信服务号"
+                  : String((row.original as any).note || "").includes("订阅号")
+                    ? "微信订阅号"
+                    : "微信公众号")
+              : (platformLabelMap[row.original.platform] ?? row.original.platform)}
           </Badge>
         </div>
       ),
@@ -1101,7 +1328,7 @@ function AccountPageContent() {
       enableSorting: false,
       cell: ({ row }) => (
         <div className="flex justify-end gap-2">
-          {(row.original.platform === "tiktok" || row.original.platform === "youtube") && (
+          {(row.original.platform === "tiktok" || row.original.platform === "youtube" || row.original.platform === "weibo") && (
             <Button
               size="sm"
               variant="outline"
@@ -1155,11 +1382,90 @@ function AccountPageContent() {
         // description="集中管理矩阵账号，支持扫码绑定"
         actions={
           <>
-
+            {showCookieImport && (
+              <Dialog open={cookieImportOpen} onOpenChange={setCookieImportOpen}>
+                <DialogTrigger asChild>
+                  <Button variant="outline" className="rounded-2xl">
+                    <KeyRound className="h-4 w-4" />
+                    导入 Cookie
+                  </Button>
+                </DialogTrigger>
+                <DialogContent className="max-w-xl">
+                  <DialogHeader>
+                    <DialogTitle>导入 Cookie 添加账号</DialogTitle>
+                    <DialogDescription>
+                      将浏览器中的 Cookie 导入到当前工作空间，系统会自动识别平台账号昵称。
+                    </DialogDescription>
+                  </DialogHeader>
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label>平台</Label>
+                        <Select value={cookieImportPlatform} onValueChange={setCookieImportPlatform}>
+                          <SelectTrigger>
+                            <SelectValue placeholder="选择平台" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="douyin">抖音</SelectItem>
+                            <SelectItem value="xiaohongshu">小红书</SelectItem>
+                            <SelectItem value="bilibili">B站</SelectItem>
+                            <SelectItem value="channels">视频号</SelectItem>
+                            <SelectItem value="kuaishou">快手</SelectItem>
+                            <SelectItem value="weibo">微博</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-2">
+                        <Label>自定义昵称（选填）</Label>
+                        <Input
+                          value={cookieImportName}
+                          onChange={(e) => setCookieImportName(e.target.value)}
+                          placeholder="留空自动读取平台昵称"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <Label>备注（选填）</Label>
+                      <Input
+                        value={cookieImportRemark}
+                        onChange={(e) => setCookieImportRemark(e.target.value)}
+                        placeholder="如：主号 / 品牌官号"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Cookie 内容</Label>
+                      <Textarea
+                        rows={6}
+                        value={cookieImportText}
+                        onChange={(e) => setCookieImportText(e.target.value)}
+                        placeholder="粘贴 Chrome F12 → Network 请求头中的 Cookie 字符串，或 Cookie-Editor 导出的 JSON"
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  <DialogFooter>
+                    <Button variant="outline" onClick={() => setCookieImportOpen(false)} disabled={cookieImporting}>
+                      取消
+                    </Button>
+                    <Button onClick={() => void handleCookieImport()} disabled={cookieImporting || !cookieImportText.trim()}>
+                      {cookieImporting ? (
+                        <>
+                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          导入中...
+                        </>
+                      ) : (
+                        "确认导入"
+                      )}
+                    </Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
+            )}
             <Dialog
               open={dialogOpen}
               onOpenChange={(open) => {
                 setDialogOpen(open)
+                if (!open) setAddingWechatMp(false)
                 if (open && !formState.id && !activeSessionRef.current) {
                   // 新绑定：给本次弹窗会话生成稳定 account_id（短信/Cookie 导入复用）
                   setBindAccountId(`account_${Date.now()}`)
@@ -1183,14 +1489,17 @@ function AccountPageContent() {
                   <div className="space-y-2">
                     <Label>平台</Label>
                     <Select
-                      value={formState.platform}
-                      onValueChange={(value: PlatformKey) => {
+                      value={addingWechatMp && !formState.id ? "wechat_mp" : formState.platform}
+                      onValueChange={(value: PlatformKey | "wechat_mp") => {
                         void cancelBinding()
                         setBindingStatus("idle")
                         setQrImage(null)
                         setLoginMode("qrcode")
+                        setWeiboLoginMode("qrcode")
                         setLoginRole("creator")
                         setLoginPhone("")
+                        setAddingWechatMp(value === "wechat_mp")
+                        if (value === "wechat_mp") return
                         setFormState((prev) => ({ ...prev, platform: value }))
                       }}
                       disabled={!!formState.id}
@@ -1199,6 +1508,7 @@ function AccountPageContent() {
                         <SelectValue placeholder="选择平台" />
                       </SelectTrigger>
                       <SelectContent>
+                        {!formState.id && <SelectItem value="wechat_mp">微信公众号 / 服务号</SelectItem>}
                         {visiblePlatformOptions.map((key) => (
                           <SelectItem key={key} value={key}>
                             {platformLabelMap[key] || key}
@@ -1207,14 +1517,107 @@ function AccountPageContent() {
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-2">
-                    <Label>备注（可选）</Label>
-                    <Input
-                      placeholder="为账号添加备注"
-                      value={formState.name}
-                      onChange={(event) => setFormState((prev) => ({ ...prev, name: event.target.value }))}
-                    />
-                  </div>
+                  {addingWechatMp && !formState.id ? (
+                    <WechatMpLogin verifySaved={async (accountId) => {
+              const latest = await refetch()
+              return Boolean(latest.isSuccess && latest.data?.data.some(
+                (item: Account) => item.id === accountId && String(item.platform) === "wechat_mp"
+              ))
+            }} />
+                  ) : <>
+                  {formState.id ? (
+                    <div className="space-y-3 rounded-2xl border border-border/70 bg-card p-4">
+                      <div className="space-y-1">
+                        <Label>这次要改</Label>
+                        <div className="grid grid-cols-2 gap-2">
+                          {([
+                            { value: "name", label: "账号名", hint: "列表「账号」列显示的名字" },
+                            { value: "note", label: "备注", hint: "只给自己看的说明" },
+                          ] as const).map((option) => {
+                            const active = formState.editTarget === option.value
+                            return (
+                              <button
+                                key={option.value}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => setFormState((prev) => ({ ...prev, editTarget: option.value }))}
+                                className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                                  active
+                                    ? "border-primary/70 bg-accent text-foreground"
+                                    : "border-border/70 bg-background text-foreground/70 hover:bg-accent/40"
+                                }`}
+                              >
+                                <span className="block text-sm font-medium">{option.label}</span>
+                                <span className="block text-[11px] text-muted-foreground">{option.hint}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                      {formState.editTarget === "name" ? (
+                        <div className="space-y-2">
+                          <Label htmlFor="account-name">账号名</Label>
+                          <Input
+                            id="account-name"
+                            maxLength={100}
+                            placeholder="填写这个账号在列表里显示的名字"
+                            value={formState.name}
+                            onChange={(event) => setFormState((prev) => ({ ...prev, name: event.target.value }))}
+                          />
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-8 rounded-xl px-3 text-xs border-border/70 bg-black hover:bg-accent/50"
+                              disabled={restoringName}
+                              onClick={() => void handleRestoreAccountName()}
+                            >
+                              {restoringName ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="mr-1 h-3.5 w-3.5" />}
+                              还原账号名
+                            </Button>
+                            <span className="text-[11px] text-muted-foreground">还原会把名字改回平台上的原始显示名，备注不受影响</span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <Label htmlFor="account-note">备注</Label>
+                          <Input
+                            id="account-note"
+                            maxLength={500}
+                            placeholder="给这个账号加个说明，留空即清空备注"
+                            value={formState.note}
+                            onChange={(event) => setFormState((prev) => ({ ...prev, note: event.target.value }))}
+                          />
+                          <p className="text-[11px] text-muted-foreground">改备注不会改动账号名</p>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <Label>备注（可选）</Label>
+                      <Input
+                        placeholder="为账号添加备注"
+                        value={formState.name}
+                        onChange={(event) => setFormState((prev) => ({ ...prev, name: event.target.value }))}
+                      />
+                    </div>
+                  )}
+                  {formState.id && formState.platform === "weibo" && (
+                    <div className="space-y-2 rounded-2xl border border-border/70 bg-card p-4">
+                      <Label htmlFor="weibo-uid">微博 uid（数据回收需要）</Label>
+                      <Input
+                        id="weibo-uid"
+                        inputMode="numeric"
+                        placeholder="例如 1234567890，或 https://weibo.com/u/1234567890"
+                        value={formState.userId || ""}
+                        onChange={(event) => setFormState((prev) => ({ ...prev, userId: event.target.value }))}
+                      />
+                      <p className="text-[11px] text-muted-foreground">
+                        浏览器登录成功后会自动写入 uid；若未取到，请手动填写微博 uid 后再保存。数据回收只使用 uid，不使用 cookie。
+                      </p>
+                    </div>
+                  )}
                   {!formState.id && formState.platform === "youtube" && (
                     <div className="space-y-2 rounded-2xl border border-border/70 bg-card p-4">
                       <Label>YouTube 频道（可选，自动解析）</Label>
@@ -1288,7 +1691,11 @@ function AccountPageContent() {
                       <div className="mt-4 space-y-2">
                         <p className="text-xs font-medium">登录方式</p>
                         <div className="flex gap-1 rounded-md border border-zinc-600 bg-muted/30 p-1" role="group" aria-label="登录方式">
-                          {<Button type="button" size="sm" className={`flex-1 ${loginMode === "qrcode" ? "bg-foreground text-background hover:bg-foreground/90" : "bg-transparent text-muted-foreground hover:bg-muted"}`} variant="outline" aria-pressed={loginMode === "qrcode"} disabled={bindingStatus !== "idle"} onClick={() => setLoginMode("qrcode")}>{isQrPlatform ? "扫码登录" : "浏览器登录"}</Button>}
+                          {formState.platform === "weibo" && (<>
+                            <Button type="button" size="sm" className={`flex-1 ${weiboLoginMode === "qrcode" ? "bg-foreground text-background hover:bg-foreground/90" : "bg-transparent text-muted-foreground hover:bg-muted"}`} variant="outline" aria-pressed={weiboLoginMode === "qrcode"} disabled={["pending", "logging_in", "success"].includes(bindingStatus)} onClick={() => { if (bindingStatus === "idle") { setWeiboLoginMode("qrcode"); return; } if (bindingStatus === "code") { void cancelBinding(); setBindingStatus("idle"); setWeiboLoginMode("qrcode") } }}>扫码登录</Button>
+                            <Button type="button" size="sm" className={`flex-1 ${weiboLoginMode === "browser" ? "bg-foreground text-background hover:bg-foreground/90" : "bg-transparent text-muted-foreground hover:bg-muted"}`} variant="outline" aria-pressed={weiboLoginMode === "browser"} disabled={["pending", "logging_in", "success"].includes(bindingStatus)} onClick={() => { if (bindingStatus === "idle") { setWeiboLoginMode("browser"); return; } if (bindingStatus === "code") { void cancelBinding(); setBindingStatus("idle"); setWeiboLoginMode("browser") } }}>浏览器登录</Button>
+                          </>)}
+                          {formState.platform !== "weibo" && <Button type="button" size="sm" className={`flex-1 ${loginMode === "qrcode" ? "bg-foreground text-background hover:bg-foreground/90" : "bg-transparent text-muted-foreground hover:bg-muted"}`} variant="outline" aria-pressed={loginMode === "qrcode"} disabled={bindingStatus !== "idle"} onClick={() => setLoginMode("qrcode")}>{isQrPlatform ? "扫码登录" : "浏览器登录"}</Button>}
                           {supportsSmsLogin && <Button type="button" size="sm" className={`flex-1 ${loginMode === "sms" ? "bg-foreground text-background hover:bg-foreground/90" : "bg-transparent text-muted-foreground hover:bg-muted"}`} variant="outline" aria-pressed={loginMode === "sms"} disabled={bindingStatus !== "idle"} onClick={() => setLoginMode("sms")}>短信验证码</Button>}
                         </div>
                       </div>
@@ -1300,27 +1707,72 @@ function AccountPageContent() {
                       <p className="mt-3 text-xs text-muted-foreground">
                         {smsVerification ? smsVerification.stage === "platform_verification" ? "请使用原设备扫描下方二维码完成身份验证。" : smsVerification.stage === "code" ? "请提供手机收到的验证码" : "请先获取短信验证码；遇到安全验证时打开远程验证画面。" : loginMode === "sms" && supportsSmsLogin ? "输入手机号后开始验证码登录" : isQrPlatform
                           ? "点击按钮获取二维码"
-                          : "TikTok / YouTube 需用浏览器登录（不支持扫码）"}
+                          : formState.platform === "weibo"
+                            ? weiboLoginMode === "qrcode"
+                              ? "点击按钮获取微博二维码，用微博 App 扫码并在手机上确认即可绑定"
+                              : "微博浏览器登录会打开本机浏览器窗口等待手动完成（最长 10 分钟）；也可从本机 Chrome 导入已登录会话"
+                            : "TikTok / YouTube 需用浏览器登录（不支持扫码）"}
                       </p>
                       <div className="mt-4 flex flex-col items-center justify-center gap-3 py-4">
                         {bindingStatus === "idle" && (
                           <div className="flex flex-col items-center gap-2">
-                            <Button variant="secondary" disabled={loginMode === "sms" && supportsSmsLogin && !/^1[0-9]{10}$/.test(loginPhone)} onClick={startBinding}>
-                              {isQrPlatform ? (
+                            <Button variant="secondary" disabled={isSmsLogin && !isSmsPhoneValid} onClick={startBinding}>
+                              {usesQrFlow ? (
                                 <QrCode className="h-4 w-4" />
                               ) : (
                                 <MonitorSmartphone className="h-4 w-4" />
                               )}
-                              {loginMode === "sms" && supportsSmsLogin ? "开始验证码登录" : isQrPlatform ? "获取二维码" : "浏览器登录"}
+                              {loginMode === "sms" && supportsSmsLogin ? "开始验证码登录" : usesQrFlow ? "获取二维码" : "浏览器登录"}
                             </Button>
+                            {formState.platform === "weibo" && (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                className="rounded-xl"
+                                onClick={() => void startBrowserLogin("import-chrome")}
+                              >
+                                <MonitorSmartphone className="h-4 w-4" />
+                                从本机 Chrome 导入
+                              </Button>
+                            )}
+                            {formState.platform === "weibo" && isWeiboQrLogin && (
+                              <p className="max-w-xs text-center text-[11px] leading-4 text-muted-foreground">
+                                扫码登录会直接写入 Cookie 并自动回填微博 uid；也可切到「浏览器登录」打开本机浏览器，或从本机 Chrome 导入已登录会话。
+                              </p>
+                            )}
+                            {formState.platform === "weibo" && !isWeiboQrLogin && (
+                              <p className="max-w-xs text-center text-[11px] leading-4 text-muted-foreground">
+                                浏览器登录会打开本机浏览器窗口等待手动完成（最长 10 分钟），成功后自动入库并回填 uid；若 uid 缺失，可在账号「编辑」中补填。
+                              </p>
+                            )}
                           </div>
                         )}
                         {bindingStatus === "pending" && (
                           <div className="flex flex-col items-center gap-2 text-sm text-foreground/70 w-full px-8">
                             <Loader2 className="h-6 w-6 animate-spin text-foreground" />
-                            <span>{loginMode === "sms" && supportsSmsLogin ? "正在准备验证码登录…" : isQrPlatform ? "正在初始化二维码..." : "正在启动浏览器 / 检测登录态..."}</span>
+                            <span>{loginMode === "sms" && supportsSmsLogin ? "正在准备验证码登录…" : usesQrFlow ? "正在初始化二维码..." : "正在启动浏览器 / 检测登录态..."}</span>
                             <Progress value={33} className="w-full h-1 mt-2" />
                           </div>
+                        )}
+                        {bindingStatus === "code" && isWeiboQrLogin && !activeSessionRef.current && (
+                          <WeiboQrcodeLogin
+                            key={bindAccountId}
+                            accountId={bindAccountId}
+                            // 用户填了昵称/备注才传给后端；留空时由后端按微博资料回填，避免把占位昵称写进账号名
+                            name={formState.name.trim() || undefined}
+                            note={formState.note.trim() || undefined}
+                            onBound={() => {
+                              stopPolling()
+                              setBindingStatus("success")
+                              toast({ variant: "success", title: "登录成功", description: "微博账号已绑定并同步。" })
+                              void queryClient.invalidateQueries({ queryKey: ["accounts"] })
+                              void refetch()
+                              setTimeout(() => {
+                                setDialogOpen(false)
+                                setBindingStatus("idle")
+                              }, 500)
+                            }}
+                          />
                         )}
                         {activeSessionRef.current && <Button type="button" variant="outline" onClick={() => void cancelBinding()}>结束登录会话</Button>}
                         {activeSessionRef.current && ["code", "logging_in"].includes(bindingStatus) && <Button size="sm" variant="ghost" onClick={() => resumeLoginPolling(activeSessionRef.current!, smsVerification)}>刷新登录状态</Button>}
@@ -1328,14 +1780,14 @@ function AccountPageContent() {
                           <div role="status" aria-live="polite" className="flex flex-col items-center gap-3 py-8 text-sm text-foreground/70">
                             {activeSessionRef.current ? <>
                               <Loader2 className="h-8 w-8 animate-spin text-foreground" />
-                              <span className="font-medium text-foreground">{loginMode === "qrcode" ? "已扫码，正在确认登录…" : "登录中…"}</span>
-                              <span>{loginMode === "qrcode" ? "请在手机上确认登录，确认后会自动同步账号" : "正在确认验证结果并同步账号，请稍候"}</span>
+                              <span className="font-medium text-foreground">{formState.platform === "channels" ? "请选择要登录的视频号" : loginMode === "qrcode" ? "已扫码，正在确认登录…" : "登录中…"}</span>
+                              <span>{formState.platform === "channels" ? "请在本弹窗下方完成账号选择，完成后自动同步到账号列表" : loginMode === "qrcode" ? "请在手机上确认登录，确认后会自动同步账号" : "正在确认验证结果并同步账号，请稍候"}</span>
                             </> : <>
                               <p>登录连接已中断，请重新开始登录。</p>
                               <Button variant="secondary" onClick={startBinding}>重新开始登录</Button>
                             </>}
-                            {activeSessionRef.current && loginMode === "sms" && <div className="w-full space-y-3 text-left">
-                              <p className="text-xs text-muted-foreground">如果平台要求选择关联账号或继续验证，请直接在下方画面操作。选择完成后会自动同步账号。</p>
+                            {activeSessionRef.current && (loginMode === "sms" || formState.platform === "channels") && <div className="w-full space-y-3 text-left">
+                              {formState.platform !== "channels" && <p className="text-xs text-muted-foreground">如果平台要求选择关联账号或继续验证，请直接在下方画面操作。选择完成后会自动同步账号。</p>}
                               <RemoteLoginView sessionId={activeSessionRef.current} />
                             </div>}
                           </div>
@@ -1380,14 +1832,15 @@ function AccountPageContent() {
                               </div>
                             )}
                             {smsVerification?.stage === "account_selection" && !platformVerificationOpen && <div className="w-full space-y-3 rounded-xl border border-border p-3 text-left">
-                              <p className="text-sm font-semibold">选择要登录的抖音账号</p>
-                              <p className="text-xs text-muted-foreground">此手机号关联多个账号，请选择本次需要绑定的账号。</p>
-                              <Button size="sm" variant="secondary" onClick={() => setPlatformVerificationOpen(true)}>查看平台身份验证 / 原设备扫码</Button>
+                              <p className="text-sm font-semibold">选择要登录的{formState.platform === "channels" ? "视频号" : "抖音账号"}</p>
+                              <p className="text-xs text-muted-foreground">请选择本次需要绑定的账号，完成后自动同步。</p>
+                              {formState.platform !== "channels" && <Button size="sm" variant="secondary" onClick={() => setPlatformVerificationOpen(true)}>查看平台身份验证 / 原设备扫码</Button>}
                               {smsVerification.accounts?.map(account => <button key={account.account_id} type="button" disabled={smsBusy} onClick={() => void handleSmsAction("select_account", account.account_id)} className="flex w-full items-center gap-3 rounded-lg border border-border p-3 text-left hover:bg-accent disabled:opacity-50">
                                 {account.avatar && <img src={account.avatar} alt="" className="h-10 w-10 rounded-full object-cover" />}
-                                <span><span className="block text-sm font-medium">{account.name}</span><span className="block text-xs text-muted-foreground">抖音号：{account.account_id}</span></span>
+                                <span><span className="block text-sm font-medium">{account.name}</span>{formState.platform !== "channels" && <span className="block text-xs text-muted-foreground">抖音号：{account.account_id}</span>}</span>
                               </button>)}
                               {smsMessage && <p role="status" className="text-xs text-destructive">{smsMessage}</p>}
+                              {formState.platform === "channels" && activeSessionRef.current && <RemoteLoginView sessionId={activeSessionRef.current} />}
                             </div>}
                             {platformVerificationOpen && activeSessionRef.current && <div className="w-full space-y-3 rounded-xl border border-border p-3 text-left">
                               <p className="text-sm font-semibold">平台身份验证 / 原设备扫码</p>
@@ -1432,23 +1885,24 @@ function AccountPageContent() {
                         )}
                         {bindingStatus === "error" && (
                           <div className="flex flex-col items-center gap-2 rounded-2xl border border-border bg-black p-3 text-sm text-white">
-                            <span>连接出错，请重新获取二维码</span>
-                            <Button size="sm" variant="ghost" className="rounded-xl bg-black" onClick={startBinding}>
-                              重新获取
+                            <span>{isSmsLogin ? "短信登录中断，请重新开始短信登录" : usesQrFlow ? "连接出错，请重新获取二维码" : "连接出错，请重新开始浏览器登录"}</span>
+                            <Button size="sm" variant="ghost" className="rounded-xl bg-black" disabled={isSmsLogin && !isSmsPhoneValid} onClick={startBinding}>
+                              {isSmsLogin ? "重新开始短信登录" : usesQrFlow ? "重新获取" : "重新开始"}
                             </Button>
                           </div>
                         )}
                       </div>
                     </div>
                   )}
+                  </>}
                 </div>
                 <DialogFooter>
-                  <Button variant="ghost" className="rounded-2xl border border-border/70 bg-black" onClick={() => { cancelBinding(); setDialogOpen(false) }}>
+                  <Button variant="ghost" className="rounded-2xl border border-border/70 bg-black" onClick={() => { cancelBinding(); setAddingWechatMp(false); setDialogOpen(false) }}>
                     取消
                   </Button>
-                  <Button className="rounded-2xl" disabled={bindingStatus === "logging_in"} onClick={handleSaveAccount}>
+                  {(!addingWechatMp || !!formState.id) && <Button className="rounded-2xl" disabled={bindingStatus === "logging_in"} onClick={handleSaveAccount}>
                     {formState.id ? "保存修改" : bindingStatus === "success" ? "完成绑定" : "下一步"}
-                  </Button>
+                  </Button>}
                 </DialogFooter>
               </DialogContent>
             </Dialog>
@@ -1479,17 +1933,17 @@ function AccountPageContent() {
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ account_ids: allAccountIds })  // 传入所有账号ID
                   })
-                  const json = await res.json()
-                  if (json.success) {
+                  const json = await res.json().catch(() => ({}))
+                  if (res.ok && json.success) {
                     applyLoginStatusDetails(json.details)
+                    notifyLoginCheckResult(json.details)
                     await queryClient.invalidateQueries({ queryKey: ["accounts"] })
                     await refetch()
                     return
-                  } else {
-                    throw new Error(json.message || "检测失败")
                   }
+                  toast({ variant: "destructive", title: "检测请求失败", description: describeCheckError(json.detail || json.error || json.message || `请求失败 (${res.status})`) })
                 } catch (e) {
-                  console.error("Check All Login Status Error:", e)
+                  toast({ variant: "destructive", title: "检测请求失败", description: describeCheckError(e) })
                 } finally {
                   setIsStatusChecking(false)
                 }

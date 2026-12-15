@@ -1,4 +1,4 @@
-const DEFAULT_BACKEND_URL = `http://127.0.0.1:${9200}`
+const DEFAULT_BACKEND_URL = `http://127.0.0.1:${7000}`
 
 export function normalizeBackendBaseUrl(raw: string): string {
   const trimmed = (raw || "").trim().replace(/\/+$/, "")
@@ -74,6 +74,11 @@ export const PLATFORM_CODES = {
   DOUYIN: 3,
   KUAISHOU: 4,
   BILIBILI: 5,
+  TIKTOK: 6,
+  YOUTUBE: 7,
+  BAIJIAHAO: 8,
+  TWITTER: 9,
+  WEIBO: 10,
 } as const
 
 export const PLATFORM_NAMES = {
@@ -82,4 +87,9 @@ export const PLATFORM_NAMES = {
   [PLATFORM_CODES.DOUYIN]: "抖音",
   [PLATFORM_CODES.KUAISHOU]: "快手",
   [PLATFORM_CODES.BILIBILI]: "B 站",
+  [PLATFORM_CODES.TIKTOK]: "TikTok",
+  [PLATFORM_CODES.YOUTUBE]: "YouTube",
+  [PLATFORM_CODES.BAIJIAHAO]: "百家号",
+  [PLATFORM_CODES.TWITTER]: "X / Twitter",
+  [PLATFORM_CODES.WEIBO]: "微博",
 } as const
