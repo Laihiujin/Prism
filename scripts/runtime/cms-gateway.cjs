@@ -329,14 +329,24 @@ function createGateway(options = {}) {
       const isPublicAuthRoute = (
         pathname === '/login' ||
         pathname === '/auth/login' ||
+        pathname === '/auth/logout' ||
         pathname === '/auth/setup' ||
-        pathname === '/api/auth/workspaces'
+        pathname === '/api/auth/workspaces' ||
+        pathname === '/api/auth/session'
       );
       if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
         if (!allowedHosts(req)) return json(403, { error: '来源验证失败' });
         if (session && (pathname.startsWith('/api/cms/') || pathname.startsWith('/auth/')) && !isPublicAuthRoute && req.headers['x-cms-csrf'] !== session.csrf) {
           return json(403, { error: '请求验证失败，请刷新页面' });
         }
+      }
+      if (pathname === '/api/auth/session' && req.method === 'GET') {
+        return json(200, {
+          workspaceLoginEnabled: Boolean(config.workspaceLoginEnabled),
+          authenticated: Boolean(session),
+          workspaceId: session?.workspaceId || null,
+          disabledWorkspaces: Array.isArray(config.disabledWorkspaces) ? config.disabledWorkspaces : [],
+        });
       }
       if (pathname === '/api/auth/workspaces' && req.method === 'GET') {
         const wsData = await fetchWorkspacesFromBackend();

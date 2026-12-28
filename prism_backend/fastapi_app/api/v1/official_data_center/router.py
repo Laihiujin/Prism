@@ -894,15 +894,31 @@ async def export_official_data_to_miaoda(payload: MiaodaExportRequest):
     collector_key = (payload.collector_key or "").strip() or str(saved.get("collector_key") or "").strip()
 
     store = get_media_store()
-    accounts = store.list_accounts(platform=payload.platform if payload.platform and payload.platform != "all" else None)
-    # 不再截断：妙搭要的是全量官媒明细。limit 给一个足够大的上限，只防内存爆掉。
-    works_res = store.list_works(
-        platform=payload.platform if payload.platform and payload.platform != "all" else None,
-        limit=200_000,
-    )
-    works_by_plat: Dict[str, List[Dict[str, Any]]] = {}
-    for w in works_res.get("items") or []:
-        works_by_plat.setdefault(w["platform"], []).append(w)
+    platforms = None if (payload.platform in (None, "", "all")) else payload.platform
+    accounts = store.list_accounts(platform=platforms)
+
+    # 全量取作品：`list_works` 单次最多 1000 条（接口分页的硬上限），
+    # 所以这里按 offset 翻页把每个账号的作品取干净，不能一次传个大 limit 了事——
+    # 那样只会被静默截断在 1000 条。
+    PAGE_SIZE = 1000
+
+    def _all_works(platform: str, public_account_id: str) -> List[Dict[str, Any]]:
+        collected: List[Dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = store.list_works(
+                platform=platform,
+                public_account_id=public_account_id or None,
+                limit=PAGE_SIZE,
+                offset=offset,
+            )
+            items = page.get("items") or []
+            collected.extend(items)
+            total = int(page.get("total") or 0)
+            offset += len(items)
+            if not items or offset >= total:
+                break
+        return collected
 
     headers = {"Content-Type": "application/json"}
     if collector_key:
@@ -953,27 +969,49 @@ async def export_official_data_to_miaoda(payload: MiaodaExportRequest):
     pushed = 0
     works_pushed = 0
     errors: List[str] = []
+    per_account: List[Dict[str, Any]] = []
     async with httpx.AsyncClient(timeout=120.0) as client:
         for acc in accounts:
             plat = acc["platform"]
             public_id = str(acc.get("public_account_id") or "")
-            # 必须按公开账号 ID 归属作品；只按名字匹配会把同平台多账号的作品混在一起。
-            plat_works = [
-                w for w in works_by_plat.get(plat, [])
-                if public_id and str(w.get("publicAccountId") or w.get("public_account_id") or "") == public_id
-            ]
-            if not plat_works:
-                plat_works = works_by_plat.get(plat, []) if len(accounts) == 1 else []
+            # 按公开账号 ID 归属作品：同平台多账号必须各推各的，不能按名字猜。
+            plat_works = _all_works(plat, public_id)
             daily_rows = store.daily_series(days=payload.days, platform=plat, public_account_id=public_id or None)
             try:
                 failure = await _push_works(client, plat, acc, plat_works, daily_rows)
                 if failure:
                     errors.append(f"{plat}/{acc.get('account_name')}: {failure}")
+                    per_account.append({
+                        "platform": plat,
+                        "publicAccountId": public_id,
+                        "accountName": acc.get("account_name"),
+                        "works": len(plat_works),
+                        "daily": len(daily_rows),
+                        "ok": False,
+                        "error": failure,
+                    })
                 else:
                     pushed += 1
                     works_pushed += len(plat_works)
+                    per_account.append({
+                        "platform": plat,
+                        "publicAccountId": public_id,
+                        "accountName": acc.get("account_name"),
+                        "works": len(plat_works),
+                        "daily": len(daily_rows),
+                        "ok": True,
+                    })
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{plat}/{acc.get('account_name')}: {exc}")
+                per_account.append({
+                    "platform": plat,
+                    "publicAccountId": public_id,
+                    "accountName": acc.get("account_name"),
+                    "works": len(plat_works),
+                    "daily": len(daily_rows),
+                    "ok": False,
+                    "error": str(exc),
+                })
 
     if pushed == 0 and errors:
         return JSONResponse(status_code=502, content={"success": False, "error": "；".join(errors[:3])})
@@ -983,6 +1021,8 @@ async def export_official_data_to_miaoda(payload: MiaodaExportRequest):
             "pushed_accounts": pushed,
             "total_accounts": len(accounts),
             "pushed_works": works_pushed,
+            "total_works": sum(row["works"] for row in per_account),
+            "per_account": per_account,
             "errors": errors,
             "endpoint": endpoint,
         },

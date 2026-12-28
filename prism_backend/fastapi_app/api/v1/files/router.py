@@ -710,7 +710,7 @@ async def get_ai_cover_job(job_id: str):
     仅上传文件到服务器，不创建数据库记录。
 
     限制:
-    - 最大文件大小: 160MB
+    - 文件大小: 不设固定上限（仍检查可用磁盘空间）
     - 支持格式: mp4, mov, avi, mkv等视频格式
     """
 )
@@ -727,10 +727,6 @@ async def upload_file(
         # Calculate file size
         content = await file.read()
         filesize_mb = len(content) / (1024 * 1024)
-
-        # Validate size (160MB limit)
-        if filesize_mb > 160:
-            raise BadRequestException(f"文件过大: {filesize_mb:.2f}MB，限制160MB")
 
         # Validate disk space
         if not service.validate_disk_space(filesize_mb):
@@ -795,10 +791,6 @@ async def upload_and_save(
         # Calculate file size
         content = await file.read()
         filesize_mb = len(content) / (1024 * 1024)
-
-        # Validate size (160MB limit)
-        if filesize_mb > 160:
-            raise BadRequestException(f"文件过大: {filesize_mb:.2f}MB，限制160MB")
 
         # Validate disk space
         if not service.validate_disk_space(filesize_mb):

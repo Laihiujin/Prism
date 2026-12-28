@@ -247,6 +247,7 @@ const nextConfig: NextConfig = {
     const cmsRewrites = cmsUrl ? [
       { source: "/cms", destination: `${cmsUrl}/cms` },
       { source: "/api/cms/:path*", destination: `${cmsUrl}/api/cms/:path*` },
+      { source: "/api/auth/:path*", destination: `${cmsUrl}/api/auth/:path*` },
       // CMS 的登录页与会话端点：未登录访问 /cms 时它 303 到 /login，
       // 所以 /login 也必须代理过来，否则跟着跳转就变 404。
       { source: "/login", destination: `${cmsUrl}/login` },

@@ -216,6 +216,32 @@ def analyze_sentiment(
     return sentiment, score, risk_level, matched_neg
 
 
+def _pick_platform_account_id(platform: str) -> Optional[str]:
+    """挑一个可用于直采的平台账号 id（登录态有效优先）。
+
+    create_context_with_policy 以 account_id 是否为空来决定是否启用 stealth
+    初始化与指纹注入；直采若传 None，浏览器就是裸 Chrome，抖音会用静默风控
+    拦下搜索接口（页面能开但 /general/search/ 一次都不发起）。
+    """
+    try:
+        from myUtils.cookie_manager import cookie_manager  # noqa: PLC0415
+
+        accounts = [
+            acc for acc in cookie_manager.list_flat_accounts()
+            if str(acc.get("platform") or "").lower() == platform
+        ]
+        for preferred in ("valid", None):
+            for acc in accounts:
+                if preferred is not None and acc.get("status") != preferred:
+                    continue
+                account_id = str(acc.get("account_id") or "").strip()
+                if account_id:
+                    return account_id
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[Sentiment] 选择 {platform} 直采账号失败: {exc}")
+    return None
+
+
 def _load_platform_storage_state(platform: str) -> Optional[Dict[str, Any]]:
     """从当前工作区 cookie_manager 读取已登录的抖音/小红书账号 storage_state。"""
     try:
@@ -379,6 +405,10 @@ class BrowserSearchError(RuntimeError):
     """A public-search failure safe to show without request or credential details."""
 
 
+class BrowserSearchThrottled(BrowserSearchError):
+    """平台临时风控/限流：可自动重试，不需要人工介入。"""
+
+
 class SearchResults(list):
     """Platform items with an optional explanation for incomplete collection."""
 
@@ -393,6 +423,54 @@ def _note_pagination(outcomes: set[str], data: Any) -> None:
                 outcomes.add("end")
 
 
+_CAPTCHA_PROBE_JS = """() => {
+  const node = document.querySelector(
+    '[class*="captcha"],[id*="captcha"],[class*="verify-slide"],[class*="slide-verify"],.captcha_verify_container'
+  );
+  const text = (document.body ? document.body.innerText : '') || '';
+  const visible = !!node && !!(node.offsetWidth || node.offsetHeight);
+  return { visible, text: text.slice(0, 160) };
+}"""
+
+
+async def _detect_search_gate(page) -> Optional[str]:
+    """识别登录墙/验证码，返回简短标签；正常页面返回 None。
+
+    rmc-nocaptcha 的 iframe 连正常页面都常驻（空壳风控 SDK），只能按内容判断，
+    否则会把正常页面误判成验证码。
+    """
+    try:
+        title = await page.title() or ""
+    except Exception:
+        title = ""
+    if "验证码" in title or "安全验证" in title:
+        return "安全验证"
+    try:
+        blocked = await page.get_by_text(
+            re.compile(r"^(请先登录|登录后查看|请完成安全验证|请完成验证|安全验证|拖动滑块|请完成下列验证.*)$")
+        ).first.is_visible()
+    except Exception:
+        blocked = False
+    if blocked:
+        return "登录或安全验证"
+    for frame in page.frames:
+        frame_url = (frame.url or "").lower()
+        if not any(k in frame_url for k in ("captcha", "verifycenter")):
+            continue
+        try:
+            info = await frame.evaluate(_CAPTCHA_PROBE_JS)
+        except Exception:
+            continue
+        if not isinstance(info, dict):
+            continue
+        if info.get("visible"):
+            return "滑动验证"
+        text = str(info.get("text") or "")
+        if "拖动" in text or "滑块" in text:
+            return "滑动验证"
+    return None
+
+
 async def _collect_search_pages(page, collected: SearchResults, outcomes: set[str]) -> None:
     """Continue while public results arrive, with no item or scroll-count ceiling."""
     loop = asyncio.get_running_loop()
@@ -401,15 +479,26 @@ async def _collect_search_pages(page, collected: SearchResults, outcomes: set[st
         deadline = min(run_deadline, loop.time() + seconds)
         while True:
             if "restricted" in outcomes:
-                raise BrowserSearchError("搜索请求被平台拒绝或限流，请稍后重试或在平台手动检查登录状态")
-            try:
-                gate = await page.get_by_text(
-                    re.compile(r"^(请先登录|登录后查看|请完成安全验证|请完成验证|安全验证)$")
-                ).first.is_visible()
-            except Exception:
-                gate = False
+                raise BrowserSearchThrottled("平台临时限流，本轮已自动跳过，稍后自动重试")
+            gate = await _detect_search_gate(page)
             if gate:
-                raise BrowserSearchError("搜索页面要求登录或安全验证，请在平台手动完成")
+                # 滑块验证优先自动通过；同一轮只尝试一次，失败按临时风控退避。
+                if "captcha_attempted" not in outcomes and gate != "登录或安全验证":
+                    outcomes.add("captcha_attempted")
+                    from myUtils.slider_captcha import try_solve_slider  # noqa: PLC0415
+                    try:
+                        solved = await try_solve_slider(page)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[Sentiment] 滑块自动处理异常: {str(exc)[:150]}")
+                        solved = False
+                    if solved:
+                        logger.info("[Sentiment] 滑块验证已自动通过，继续采集")
+                        # 求解耗掉了等待窗，重置后再等结果，否则会被误判成零结果。
+                        deadline = min(run_deadline, loop.time() + max(seconds, 12))
+                        continue
+                raise BrowserSearchThrottled(
+                    f"平台临时要求{gate}，本轮已自动跳过，稍后自动重试"
+                )
             if len(collected) > previous:
                 return True
             if "end" in outcomes:
@@ -440,6 +529,36 @@ async def _collect_search_pages(page, collected: SearchResults, outcomes: set[st
         raise BrowserSearchError("搜索页未加载可读内容或搜索接口未响应，不能判为零结果")
 
 
+def _pick_douyin_persistent_account() -> Optional[str]:
+    """优先挑已有持久 browser_profiles 的抖音账号。
+
+    抖音对「全新临时 profile + 登录 cookie」的组合必弹验证码中间页（实测：
+    stealth/指纹生效也拦不住），搜索接口根本不会发起；而 worker 日常登录检查
+    用的持久 profile 带历史信任，可以正常浏览。因此直采应复用该 profile。
+    """
+    try:
+        from myUtils.cookie_manager import cookie_manager  # noqa: PLC0415
+        from myUtils.browser_context import persistent_browser_manager  # noqa: PLC0415
+
+        for acc in cookie_manager.list_flat_accounts():
+            if str(acc.get("platform") or "").lower() != "douyin":
+                continue
+            account_id = str(acc.get("account_id") or "").strip()
+            if not account_id:
+                continue
+            user_id = acc.get("user_id") or None
+            try:
+                profile_dir = persistent_browser_manager.get_user_data_dir(
+                    account_id, "douyin", user_id=user_id)
+            except Exception:  # noqa: BLE001
+                continue
+            if Path(profile_dir).is_dir():
+                return account_id
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[Sentiment] 选择抖音持久 profile 账号失败: {exc}")
+    return None
+
+
 async def _crawl_douyin_keyword_browser(keyword: str) -> List[Dict[str, Any]]:
     state = _load_platform_storage_state("douyin")
     if not state:
@@ -454,16 +573,36 @@ async def _crawl_douyin_keyword_browser(keyword: str) -> List[Dict[str, Any]]:
     pw = await async_playwright().start()
     browser = ctx = None
     try:
-        browser, ctx, _, _ = await create_context_with_policy(
-            pw,
-            platform="douyin",
-            account_id=None,
-            # Use the regular visible search page on the existing Docker desktop.
-            headless=False,
-            storage_state=state,
-            force_ephemeral=True,
-            disable_proxy=True,
-        )
+        persistent_account = _pick_douyin_persistent_account()
+        if persistent_account:
+            # 复用 worker 日常使用、已积累信任的持久 profile（只读搜索浏览）。
+            browser, ctx, _, _ = await create_context_with_policy(
+                pw,
+                platform="douyin",
+                account_id=persistent_account,
+                headless=False,
+                disable_proxy=True,
+            )
+            # 持久 profile 可能滞后于 cookie 文件（抖音要求登录才能用关键词搜索，
+            # 未登录只会停在空结果页且不发起 general/search）。注入最新登录态。
+            try:
+                if ctx is not None and state.get("cookies"):
+                    await ctx.add_cookies(state["cookies"])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Sentiment] 注入抖音登录 cookie 失败: %s", str(exc)[:200])
+        else:
+            # 没有现成持久 profile 时退回临时 profile + 登录 cookie。
+            browser, ctx, _, _ = await create_context_with_policy(
+                pw,
+                platform="douyin",
+                # 带真实账号启用 stealth/指纹，否则抖音静默风控会拦下搜索接口。
+                account_id=_pick_platform_account_id("douyin"),
+                # Use the regular visible search page on the existing Docker desktop.
+                headless=False,
+                storage_state=state,
+                force_ephemeral=True,
+                disable_proxy=True,
+            )
         page = await ctx.new_page()
 
         async def _on_resp(resp):
@@ -518,7 +657,7 @@ async def _crawl_xhs_keyword_browser(keyword: str) -> List[Dict[str, Any]]:
         browser, ctx, _, _ = await create_context_with_policy(
             pw,
             platform="xiaohongshu",
-            account_id=None,
+            account_id=_pick_platform_account_id("xiaohongshu"),
             headless=True,
             storage_state=state,
             force_ephemeral=True,
@@ -717,7 +856,7 @@ async def _crawl_kuaishou_keyword_browser(keyword: str) -> List[Dict[str, Any]]:
         browser, ctx, _, _ = await create_context_with_policy(
             pw,
             platform="kuaishou",
-            account_id=None,
+            account_id=_pick_platform_account_id("kuaishou"),
             headless=True,
             storage_state=state,
             force_ephemeral=True,
@@ -901,7 +1040,7 @@ async def _crawl_comments_douyin(item_id: str, url: str, max_comments: int = 40)
         browser = ctx = None
         try:
             browser, ctx, _, _ = await create_context_with_policy(
-                pw, platform="douyin", account_id=None, headless=True,
+                pw, platform="douyin", account_id=_pick_platform_account_id("douyin"), headless=True,
                 storage_state=state, force_ephemeral=True, disable_proxy=True,
             )
             page = await ctx.new_page()
@@ -988,7 +1127,7 @@ async def _crawl_comments_xhs(item_id: str, url: str, max_comments: int = 40) ->
         browser = ctx = None
         try:
             browser, ctx, _, _ = await create_context_with_policy(
-                pw, platform="xiaohongshu", account_id=None, headless=True,
+                pw, platform="xiaohongshu", account_id=_pick_platform_account_id("xiaohongshu"), headless=True,
                 storage_state=state, force_ephemeral=True, disable_proxy=True,
             )
             page = await ctx.new_page()
@@ -1362,6 +1501,7 @@ class SentimentHub:
         used_source = ""
         stop_reason = None
         err_msg: Optional[str] = None
+        transient = False
 
         if source_mode in ("browser_first", "browser_only"):
             try:
@@ -1378,12 +1518,21 @@ class SentimentHub:
                     stop_reason = getattr(fetched, "stop_reason", None)
                 else:
                     err_msg = "直采未截获到搜索结果（可能触发登录墙或风控）"
+            except BrowserSearchThrottled as exc:
+                # 风控/限流是暂时的，交给任务层退避重试，不要转人工。
+                err_msg = str(exc)
+                transient = True
             except BrowserSearchError as exc:
                 err_msg = str(exc)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                # 不落日志的话，线上只会看到这句通用文案，永远查不到真因。
+                logger.warning(
+                    "[Sentiment] %s 关键词直采浏览器异常: %s: %s",
+                    plat, type(exc).__name__, str(exc)[:300],
+                )
                 err_msg = "直采浏览器未能完成搜索，请检查账号登录状态和网络"
 
-        if not fetched and source_mode in ("browser_first", "tikhub_backup"):
+        if not fetched and not transient and source_mode in ("browser_first", "tikhub_backup"):
             try:
                 if plat == "douyin":
                     fetched = await _crawl_douyin_keyword_tikhub(kw)
@@ -1406,12 +1555,18 @@ class SentimentHub:
         return fetched, {
             "keyword": kw, "platform": plat, "count": len(fetched),
             "source": used_source or "none", "error": err_msg, "stop_reason": stop_reason,
+            # 风控/限流属于暂时状态：标记 transient，由任务层退避后自动重试，
+            # 不消耗 TikHub 配额、也不需要人工介入。
+            "transient": transient,
+            "retry_after": 120 if transient else 0,
             "retryable": bool(
-                used_source == "browser" and fetched and
-                (
-                    (stop_reason is None and plat in {"douyin", "xiaohongshu", "kuaishou"})
-                    or (stop_reason or "").startswith(
-                        ("滚动后没有新结果", "平台仍有结果或未声明结束", "B站达到本次请求时限")
+                transient or (
+                    used_source == "browser" and fetched and
+                    (
+                        (stop_reason is None and plat in {"douyin", "xiaohongshu", "kuaishou"})
+                        or (stop_reason or "").startswith(
+                            ("滚动后没有新结果", "平台仍有结果或未声明结束", "B站达到本次请求时限")
+                        )
                     )
                 )
             ),

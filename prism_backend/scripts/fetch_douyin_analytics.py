@@ -2,7 +2,6 @@
 Fetch video analytics data from Douyin (抖音) platform
 Uses the API endpoint to get video statistics
 """
-import os
 import requests
 import sqlite3
 from pathlib import Path
@@ -11,7 +10,7 @@ from typing import Dict, Optional, List
 from difflib import SequenceMatcher
 
 # API endpoint for fetching Douyin video data
-DOUYIN_API_URL = os.getenv("DOUYIN_API_URL", "http://127.0.0.1:8000/api/douyin/web/fetch_one_video")
+DOUYIN_API_URL = "http://127.0.0.1:8000/api/douyin/web/fetch_one_video"
 
 
 def calculate_similarity(str1: str, str2: str) -> float:

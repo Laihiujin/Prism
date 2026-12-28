@@ -2,8 +2,45 @@ import { NextRequest, NextResponse } from "next/server"
 import { isLanHost } from "@/lib/lan-host"
 
 const prefix = "/hermes-dashboard"
+const PUBLIC_PREFIXES = ["/login", "/cms", "/auth/", "/api/", "/_next/", "/docs", "/apidocs", "/health"]
+const STATIC_EXT = /\.(?:svg|png|jpg|jpeg|gif|webp|ico|css|js|map|woff2?|ttf|eot|json|txt)$/i
+
+async function checkWorkspaceLoginGate(request: NextRequest): Promise<NextResponse | null> {
+  const { pathname } = request.nextUrl
+  if (
+    PUBLIC_PREFIXES.some((p) => pathname === p || pathname.startsWith(p)) ||
+    STATIC_EXT.test(pathname)
+  ) {
+    return null
+  }
+  const cmsUrl = (process.env.PRISM_CMS_URL || "").trim().replace(/\/+$/, "")
+  if (!cmsUrl) return null
+  try {
+    const res = await fetch(`${cmsUrl}/api/auth/session`, {
+      method: "GET",
+      headers: { cookie: request.headers.get("cookie") || "" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(1200),
+    })
+    if (res.ok) {
+      const data = (await res.json()) as { workspaceLoginEnabled?: boolean; authenticated?: boolean }
+      if (data?.workspaceLoginEnabled && !data?.authenticated) {
+        const loginUrl = new URL("/login", request.url)
+        if (pathname && pathname !== "/") loginUrl.searchParams.set("next", pathname)
+        return NextResponse.redirect(loginUrl)
+      }
+    }
+  } catch {
+    // CMS 未启动或超时时放行本地开发工作台
+  }
+  return null
+}
 
 export async function proxy(request: NextRequest) {
+  if (!request.nextUrl.pathname.startsWith(prefix)) {
+    const gateResponse = await checkWorkspaceLoginGate(request)
+    return gateResponse ?? NextResponse.next()
+  }
   const configured = process.env.PRISM_HERMES_PROXY_TARGET
   if (!configured) return new NextResponse(null, { status: 404 })
   let host: URL, target: URL
@@ -55,4 +92,4 @@ export async function proxy(request: NextRequest) {
   return NextResponse.rewrite(target, { request: { headers } })
 }
 
-export const config = { matcher: ["/hermes-dashboard/:path*"] }
+export const config = { matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"] }

@@ -289,11 +289,38 @@ async def serve_stdio(reader=None, writer=None) -> int:
         return json.dumps([{k: tool[k] for k in ("name", "description", "inputSchema") if k in tool}
                            for name, tool in sorted(current.items())], sort_keys=True, ensure_ascii=False)
 
+    def _catalog_mtime() -> float:
+        base = Path(_PRISM_BACKEND_DIR) / "fastapi_app"
+        latest = 0.0
+        for sub in ("agent", "services", "api"):
+            root = base / sub
+            if not root.exists():
+                continue
+            for py in root.rglob("*.py"):
+                try:
+                    mt = py.stat().st_mtime
+                    if mt > latest:
+                        latest = mt
+                except OSError:
+                    continue
+        return latest
+
     async def watch_catalog():
         nonlocal tools
+        try:
+            interval = float(os.getenv("PRISM_MCP_WATCH_INTERVAL", "30"))
+        except ValueError:
+            interval = 30.0
+        if interval <= 0:
+            return
         previous = signature(tools)
+        last_mtime = await asyncio.to_thread(_catalog_mtime)
         while True:
-            await asyncio.sleep(2)
+            await asyncio.sleep(interval)
+            cur_mtime = await asyncio.to_thread(_catalog_mtime)
+            if cur_mtime <= last_mtime:
+                continue
+            last_mtime = cur_mtime
             refreshed = await asyncio.to_thread(_refresh_tools)
             current = signature(refreshed)
             if current != previous:

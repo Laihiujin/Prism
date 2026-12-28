@@ -18,6 +18,9 @@ PARALLEL_SEARCHES = 4
 ACTIVE_JOBS = 4
 WRITE_BATCH = 25
 IDLE_ROUNDS = 2
+# 平台临时风控（验证码/限流）不判死：退避后自动重试，不找人、不烧 TikHub 配额。
+THROTTLE_RETRIES = 2
+THROTTLE_BACKOFF = (120, 300)
 HISTORY_SECONDS = 3600
 WATCH_TICK = 15
 WATCH_LEASE = 90
@@ -169,6 +172,7 @@ async def _run_job(job, hub, topic, negatives, mode):
         progress["status"] = "running"
         observed = set()
         idle = 0
+        throttled = 0
         while True:
             async with slots:
                 records, run = await hub.crawl_pair(progress["keyword"], progress["platform"], mode)
@@ -182,6 +186,16 @@ async def _run_job(job, hub, topic, negatives, mode):
                 progress["stop_reason"] = "已达到目标条数"
                 progress["status"] = "done"
                 return
+            if run.get("transient"):
+                # 验证码/限流：退避后自己再试，不落到「失败」也不提示人工处理。
+                throttled += 1
+                if throttled > THROTTLE_RETRIES:
+                    progress["error"] = None
+                    progress["stop_reason"] = "平台临时风控，已自动重试仍未恢复，稍后采集会自动继续"
+                    progress["status"] = "partial" if progress["count"] else "failed"
+                    return
+                await asyncio.sleep(run.get("retry_after") or THROTTLE_BACKOFF[0])
+                continue
             idle = idle + 1 if previous == len(observed) else 0
             if not run["retryable"] or idle >= IDLE_ROUNDS:
                 if idle >= IDLE_ROUNDS:

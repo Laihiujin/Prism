@@ -1,7 +1,7 @@
 "use client"
 
 import * as React from "react"
-import { Check, ChevronDown, Loader2, Pencil, Plus, Settings2, Trash2 } from "lucide-react"
+import { ArrowLeftRight, Check, ChevronDown, Loader2, LogOut, Pencil, Plus, Settings2, Trash2 } from "lucide-react"
 
 import { backendBaseUrl } from "@/lib/env"
 import { cn } from "@/lib/utils"
@@ -76,13 +76,28 @@ export function WorkspaceSwitcher({ collapsed, className }: Props) {
   const [renameItem, setRenameItem] = React.useState<WorkspaceItem | null>(null)
   const [renameName, setRenameName] = React.useState("")
   const [renameDesc, setRenameDesc] = React.useState("")
+  const [workspaceLoginEnabled, setWorkspaceLoginEnabled] = React.useState(false)
+  const [disabledWorkspaces, setDisabledWorkspaces] = React.useState<string[]>([])
 
   const load = React.useCallback(async (attempt = 0) => {
     setLoading(true)
     setError("")
     try {
-      const data = await apiFetch<{ workspaces: WorkspaceItem[]; active: string; running: string }>(API, undefined, 2)
-      setItems(data.workspaces || [])
+      const [data, authRes] = await Promise.all([
+        apiFetch<{ workspaces: WorkspaceItem[]; active: string; running: string }>(API, undefined, 2),
+        fetch("/api/auth/session", { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ])
+      const loginOn = Boolean(authRes?.workspaceLoginEnabled)
+      const disabled = Array.isArray(authRes?.disabledWorkspaces) ? authRes.disabledWorkspaces : []
+      setWorkspaceLoginEnabled(loginOn)
+      setDisabledWorkspaces(disabled)
+      const disabledSet = new Set(disabled)
+      const visibleList = loginOn
+        ? (data.workspaces || []).filter((item) => !disabledSet.has(item.id))
+        : (data.workspaces || [])
+      setItems(visibleList)
       setRunning(data.running || data.active || "")
       setCurrent((data.workspaces || []).find((item) => item.id === data.running) || null)
       setLoading(false)
@@ -103,6 +118,11 @@ export function WorkspaceSwitcher({ collapsed, className }: Props) {
   }, [load])
 
   const activate = async (id: string) => {
+    if (workspaceLoginEnabled) {
+      setOpen(false)
+      window.location.href = `/login?workspace=${encodeURIComponent(id)}`
+      return
+    }
     setBusy(id)
     setError("")
     try {
@@ -278,7 +298,30 @@ export function WorkspaceSwitcher({ collapsed, className }: Props) {
                   )
                 })}
             </div>
-            <div className="mt-1 border-t border-border pt-1">
+            <div className="mt-1 border-t border-border pt-1 space-y-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false)
+                  window.location.href = workspaceLoginEnabled ? "/login" : "/login?switch=1"
+                }}
+                className="flex w-full items-center gap-1.5 px-2 py-1.5 text-[11px] text-foreground/70 hover:bg-accent hover:text-foreground"
+              >
+                <ArrowLeftRight className="h-3 w-3" /> 切换工作区登录
+              </button>
+              {workspaceLoginEnabled && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setOpen(false)
+                    await fetch("/auth/logout", { method: "POST" }).catch(() => null)
+                    window.location.href = "/login"
+                  }}
+                  className="flex w-full items-center gap-1.5 px-2 py-1.5 text-[11px] text-foreground/60 hover:bg-accent hover:text-red-400"
+                >
+                  <LogOut className="h-3 w-3" /> 退出当前工作区
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setCreateOpen(true)}

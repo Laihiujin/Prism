@@ -237,24 +237,25 @@ export function HermesProviderCard() {
     }
     setLoading((prev) => ({ ...prev, test: true }))
     try {
-      const response = await fetch(API_ENDPOINTS.aiTestConnection, {
+      const response = await fetch(`${API_ENDPOINTS.base}/api/v1/agent/config/hermes/test`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          service_type: "chat",
-          provider: form.provider,
-          model_name: form.model.trim(),
-          base_url: resolvedBaseUrl,
-          api_key: form.apiKey.trim(),
+          llm: {
+            provider: form.provider,
+            model: form.model.trim(),
+            base_url: resolvedBaseUrl,
+            api_key: form.apiKey.trim(),
+          },
         }),
       })
       const payload = await response.json().catch(() => ({}))
-      if (!response.ok || payload?.connected !== true || payload?.status !== "success") {
-        throw new Error(payload?.detail || payload?.message || "测试失败")
+      if (!response.ok || payload?.data?.status !== "success") {
+        throw new Error(payload?.detail || payload?.data?.message || payload?.message || "测试失败")
       }
       toast({
         title: "模型 API 连接正常",
-        description: `${form.model}：${payload.response_preview || payload.message}`,
+        description: `${form.model}：${payload.data.test_result || payload.data.message}`,
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

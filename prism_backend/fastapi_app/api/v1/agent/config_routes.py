@@ -204,8 +204,8 @@ async def delete_config():
 async def test_agent_config(current: Optional[AgentFullConfig] = None):
     from ..ai.router import TestConnectionRequest, test_model_connection
 
-    config = {"llm": current.llm.model_dump()} if current else read_agent_config()
-    llm = config.get("llm") or {}
+    saved = read_agent_config().get("llm") or {}
+    llm = current.llm.model_dump() if current else saved
     if not llm.get("model"):
         raise HTTPException(status_code=400, detail="请提供当前模型配置或先保存模型配置")
     defaults = {
@@ -213,10 +213,21 @@ async def test_agent_config(current: Optional[AgentFullConfig] = None):
         "openrouter": "https://openrouter.ai/api/v1",
         "lmstudio": "http://127.0.0.1:1234/v1",
     }
+    def endpoint(config):
+        return (config.get("base_url") or defaults.get(config.get("provider")) or "").strip().rstrip("/")
+
+    provider = llm.get("provider", "custom")
+    base_url = endpoint(llm)
+    key = (llm.get("api_key") or "").strip()
+    if not key and base_url and (provider, base_url) == (saved.get("provider"), endpoint(saved)):
+        key = (saved.get("api_key") or "").strip()
+    if not key:
+        raise HTTPException(status_code=422, detail="请填写 API 密钥，或使用同一提供商和地址的已保存密钥")
+    if any(ch.isspace() for ch in key):
+        raise HTTPException(status_code=422, detail="API 密钥不能包含空白字符")
     result = await test_model_connection(TestConnectionRequest(
-        service_type="chat", provider=llm.get("provider", "custom"),
-        model_name=llm.get("model"), api_key=llm.get("api_key", ""),
-        base_url=llm.get("base_url") or defaults.get(llm.get("provider")),
+        service_type="chat", provider=provider,
+        model_name=llm.get("model"), api_key=key, base_url=base_url,
     ))
     return Response(success=True, data={
         "status": result["status"], "message": result.get("message"),

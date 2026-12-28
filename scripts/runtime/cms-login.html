@@ -264,7 +264,9 @@
       try {
         const res = await fetch('/api/auth/workspaces', { cache: 'no-store' });
         const data = await res.json();
-        renderWorkspaces(data.workspaces || [], data.active || '');
+        const urlParams = new URLSearchParams(location.search);
+        const requestedWs = urlParams.get('workspace') || '';
+        renderWorkspaces(data.workspaces || [], requestedWs || data.active || '');
       } catch {
         errEl.textContent = '无法连接工作区服务，请稍后重试。';
       }
@@ -283,7 +285,9 @@
         });
         const data = await response.json();
         if (!response.ok) throw Error(data.error || '密码错误');
-        location.replace('/');
+        const nextPath = new URLSearchParams(location.search).get('next') || '/';
+        const safeNext = nextPath.startsWith('/') && !nextPath.startsWith('//') ? nextPath : '/';
+        location.replace(safeNext);
       } catch (error) {
         errEl.textContent = error.message;
         submitBtn.disabled = false;
